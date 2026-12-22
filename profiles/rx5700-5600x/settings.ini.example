@@ -5,6 +5,8 @@
 language = de
 frame_rate = 240
 motion_blur = off
+vignette = off
+film_grain = off
 
 [untested]
 desired_fps = 60

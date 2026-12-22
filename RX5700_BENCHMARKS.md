@@ -37,6 +37,9 @@ Measured on real 3D gameplay (not menus) over a scripted 6-phase 120-second rout
 | **N15b (MVFG 3× HQ)** | `+ 10 medium GPU gfx opts` + `XeSS Quality (67%)` | `draws>=1000` | 2,474 | 19.44 | 20.14 | 12.23 | 28.69 | 51.43 | 3,576 | `40.0` presented FPS, `VRAM 5701/5670 MB` (**OVER**) — **reverted** |
 | **N16 (MVFG 3× Q)** | Clean `settings.ini` + `XeSS Quality (67%)` + `DSTORAGE=4/SPIN=20` | `draws>=1000` | 2,355 | 18.08 | 17.83 | 13.00 | 83.68 | 55.30 | 3,597 | `42.9–44.1` presented FPS, `VRAM 5610/5596 MB` (**OVER**) — proves `XeSS Quality` breaks 8 GB budget |
 | **N17 (MVFG 3× tune)** | `XeSS Balanced` + `DSTORAGE=4` + `SPIN=20` + `SHARPENING=0.4` | `draws>=1000` | 2,412 | 21.27 | 22.23 | 13.16 | 55.96 | 47.00 | 2,488 | `46.3` presented FPS (`4.5 s` hitch, `VRAM 5814/5609 MB`) — **discarded** |
+| **N18a (MVFG 3× FSR Q+HQ)** | `FSR 3.1 Quality (67%)` + `CAS 0.4` + 11 HQ/VRAM opts | `draws>=1000` | 2,737 | 23.62 | 22.43 | 11.64 | 64.77 | 42.34 | 1,380 | `47.1–53.5` presented FPS, `VRAM 6163/5582 MB` (**OVER**) — **discarded** |
+| **N18b (MVFG 3× XeSS Q+HQ)** | `XeSS Quality (67%)` + 11 HQ/VRAM opts | `draws>=1000` | 1,731 | 14.53 | 14.39 | 9.88 | 26.71 | 68.80 | 2,151 | `40.8–44.4` presented FPS, `VRAM 5952/5252 MB` (**OVER**) — **discarded** |
+| **N18c (15m free-roam)** | `FSR 3.1 Balanced (58%)` + `CAS 0.4` + `pom=high`, `vignette=off`, `film_grain=off` | `draws>=1000` | **15,050** | 18.83 | 18.67 | 13.24 | **73.86** | 53.10 | 3,417 | 15m stable (`0` errors!), `49.2–53.3` presented FPS, `VRAM 5836/5539 MB` (**OVER**), `12.51 µs/draw` — reverted to `XeSS Balanced`, kept `vignette=off`/`film_grain=off` |
 
 ### Draw-Matched Comparison (`2,400 ≤ draws ≤ 3,000`)
 
