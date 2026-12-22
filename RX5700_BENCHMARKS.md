@@ -42,6 +42,7 @@ Measured on real 3D gameplay (not menus) over a scripted 6-phase 120-second rout
 | **N18c (15m free-roam)** | `FSR 3.1 Balanced (58%)` + `CAS 0.4` + `pom=high`, `vignette=off`, `film_grain=off` | `draws>=1000` | **15,050** | 18.83 | 18.67 | 13.24 | **73.86** | 53.10 | 3,417 | 15m stable (`0` errors!), `49.2–53.3` presented FPS, `VRAM 5836/5539 MB` (**OVER**), `12.51 µs/draw` — reverted to `XeSS Balanced`, kept `vignette=off`/`film_grain=off` |
 | **N19 (15m profile, FG off)** | `v0.3.1` + `LARP_SAMPLE=120,20` + `LARP_RECORD_TIMES=1` | `draws>=1000` | 16,598 | 18.64 | 18.56 | 12.88 | 64.60 | 53.64 | 3,437 | Found **`State::heap_buffers` = 18.38 ms/f** (`Picks::by_watch` O(80k) scan!); draw-matched `19.52` FPS |
 | **N20 (15m BTreeMap, FG off)** | **`+ Picks::by_watch` O(log N + K) `BTreeMap`** + `large_watches` (`LARP_RECORD_TIMES=1`) | `draws>=1000` | **18,681** | **22.89 (+22.8%)** | **24.81 (+33.7%)** | **13.89** | **66.84** | **43.68 (-10 ms)** | 3,202 | Draw-matched **`24.03` FPS (-9.63 ms!)**, `VRAM 5725/5731 MB`, **`0` errors!** |
+| **N21 (25m soak, FG off)** | `v0.4.0` clean (no `LARP_RECORD_TIMES`, `LARP_SAMPLE` off) | `draws>=1000` | **27,817** | 20.17 | 20.12 | 12.39 | **93.11** | 49.57 | 3,728 | 1,513 s stable (`0` errors!), `card_wait=0.00 ms`, `VRAM 6139/5761 MB` (long-session VRAM growth > budget) |
 
 ### Draw-Matched Comparison (`2,400 ≤ draws ≤ 3,000`)
 
