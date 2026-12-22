@@ -493,6 +493,16 @@ fn apply_om(list: &crate::host::HostList, changes: &[OmChange]) {
     }
 }
 
+/// Borrows a COM interface into `ManuallyDrop` without an `AddRef`/`Release` pair.
+/// SAFETY: Caller must guarantee `list.keep(c)` keeps the underlying COM object alive
+/// for the full lifetime of the `HostList` holding the `PendingMeshDraw`.
+#[inline]
+pub(crate) fn borrow_com<T: windows::core::Interface>(c: &T) -> std::mem::ManuallyDrop<T> {
+    // SAFETY: `c.as_raw()` returns a non-owning pointer; wrapping in `ManuallyDrop`
+    // ensures `Drop` never calls `Release`, matching the absent `AddRef`.
+    unsafe { std::mem::ManuallyDrop::new(T::from_raw(c.as_raw())) }
+}
+
 pub(crate) struct PendingMeshDraw {
     pub(crate) slot_index: usize,
     /// Non-zero for direct `DispatchMesh` (skips `PREP_FAST` and `slot.indirect`);
@@ -504,14 +514,14 @@ pub(crate) struct PendingMeshDraw {
     pub(crate) cap: u32,
     pub(crate) max_primitives: u32,
     pub(crate) group_bytes: u32,
-    pub(crate) cs_pso: ID3D12PipelineState,
-    pub(crate) cs_root: ID3D12RootSignature,
+    pub(crate) cs_pso: std::mem::ManuallyDrop<ID3D12PipelineState>,
+    pub(crate) cs_root: std::mem::ManuallyDrop<ID3D12RootSignature>,
     pub(crate) cs_uav_param: u32,
     pub(crate) cs_base_param: Option<u32>,
     pub(crate) cs_map_param: Option<u32>,
     pub(crate) cs_binding: ResolvedStage,
-    pub(crate) gfx_pso: ID3D12PipelineState,
-    pub(crate) gfx_root: ID3D12RootSignature,
+    pub(crate) gfx_pso: std::mem::ManuallyDrop<ID3D12PipelineState>,
+    pub(crate) gfx_root: std::mem::ManuallyDrop<ID3D12RootSignature>,
     pub(crate) gfx_srv_param: u32,
     pub(crate) gfx_bindings: GfxBindings,
     pub(crate) pre_om: Vec<OmChange>,
@@ -1054,8 +1064,8 @@ pub(crate) fn flush_batch(
     }
     cs_order[..n_cs_items].sort_unstable_by_key(|&i| {
         (
-            windows::core::Interface::as_raw(&items[i].cs_root) as usize,
-            windows::core::Interface::as_raw(&items[i].cs_pso) as usize,
+            windows::core::Interface::as_raw(&*items[i].cs_root) as usize,
+            windows::core::Interface::as_raw(&*items[i].cs_pso) as usize,
         )
     });
     let mut cur_cs_root = 0usize;
@@ -1067,17 +1077,17 @@ pub(crate) fn flush_batch(
         for &idx in &cs_order[..n_cs_items] {
             let item = &items[idx];
             let slot = bufs.slot(item.slot_index);
-            let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
-            let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
+            let root_raw = windows::core::Interface::as_raw(&*item.cs_root) as usize;
+            let pso_raw = windows::core::Interface::as_raw(&*item.cs_pso) as usize;
             let same_pipeline = cur_cs_root == root_raw && cur_cs_pso == pso_raw;
             if cur_cs_root != root_raw {
-                l.SetComputeRootSignature(&item.cs_root);
+                l.SetComputeRootSignature(&*item.cs_root);
                 cur_cs_root = root_raw;
                 cur_cs_base = None;
                 cur_cs_map = None;
             }
             if cur_cs_pso != pso_raw {
-                l.SetPipelineState(&item.cs_pso);
+                l.SetPipelineState(&*item.cs_pso);
                 cur_cs_pso = pso_raw;
             }
             let same = same_pipeline && prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding));
@@ -1269,17 +1279,17 @@ pub(crate) fn flush_batch(
                 apply_om(list, &item.pre_om);
             }
             let slot = bufs.slot(item.slot_index);
-            let root_raw = windows::core::Interface::as_raw(&item.gfx_root) as usize;
-            let pso_raw = windows::core::Interface::as_raw(&item.gfx_pso) as usize;
+            let root_raw = windows::core::Interface::as_raw(&*item.gfx_root) as usize;
+            let pso_raw = windows::core::Interface::as_raw(&*item.gfx_pso) as usize;
             let same_pipeline = cur_gfx_root == root_raw && cur_gfx_pso == pso_raw;
             if cur_gfx_root != root_raw {
-                l.SetGraphicsRootSignature(&item.gfx_root);
+                l.SetGraphicsRootSignature(&*item.gfx_root);
                 cur_gfx_root = root_raw;
                 cur_gfx_base = None;
                 cur_gfx_map = None;
             }
             if cur_gfx_pso != pso_raw {
-                l.SetPipelineState(&item.gfx_pso);
+                l.SetPipelineState(&*item.gfx_pso);
                 cur_gfx_pso = pso_raw;
             }
             let stages = item.gfx_bindings.as_slice();

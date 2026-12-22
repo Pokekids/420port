@@ -31,6 +31,8 @@ Measured on real 3D gameplay (not menus) over a scripted 6-phase 120-second rout
 | **N11** | `object_detail_distance=0.25`, `damage_models=off`, `LARP_FRAME_RATE=240` | `draws>=1000` | 3,341 | 25.54 | 26.32 | 18.09 | 33.59 | 39.16 | 3,476 | `draws>=2000`: 25.47 (`n=3,230`), VRAM 5600/5526 — **discarded in favor of N10b** |
 | **N12** | `+ WORKERS=6`, `COPY_MEMO=1`, `TEXTURE_AT_CACHE=1`, `DESCRIPTOR_STRIPES=1`, `SKIP_NORT_PROBES=1`, `XMA_PRIORITY=0`, `MESH_PREP_GROUP=1` | `draws>=1000` | 3,780 | **29.21** | **29.46** | **23.37** | **41.37** | **34.24** | 2,685 | **+2.80 FPS avg, +7.39 FPS 1% low**, `sub_busiest=23.55 ms`, `VRAM 5337/5737`, **KEPT** |
 | **N13** | `+ draw.rs` (dedup `staged_record`, O(1) scans) & `mesh_emu.rs` (`sort_unstable_by_key`, root delta) | `draws>=1000` | 3,540 | 27.26 | 27.31 | 18.66 | 41.27 | 36.68 | 3,391 | Heavy driving/cornfield route (+26% draws!), **`sub_busiest=23.66 ms`**, `prep=3.08 ms`, `present=0.23 ms`, `VRAM 5181/5459` |
+| **N14a** | `LARP_SUBRENDER_WORKERS=7` | startup | — | — | — | — | — | — | — | Exited before click during pipeline load — keep `WORKERS=6` |
+| **N14b (5m free-roam)** | `+ borrow_com` (`ManuallyDrop`, 0 `AddRef`), lazy `stage_lists`, `vehicle_hd_count=default` | `draws>=1000` | **7,870** | **27.23** | **27.28** | **22.22** | **51.68** | 36.73 | 3,564 | 5-min real play, **`VRAM 5110/5680 MB`**, `0 errors`, **all-time best µs/draw (`7.99`)!** |
 
 ### Draw-Matched Comparison (`2,400 ≤ draws ≤ 3,000`)
 
@@ -38,21 +40,24 @@ Measured on real 3D gameplay (not menus) over a scripted 6-phase 120-second rout
 |---|---:|---:|---:|---:|---:|---:|
 | **N10b** | 69 | 26.38 ms | 9.79 µs | 3.99 ms | 2,694 | 27.87 |
 | **N12** | 1,095 | 23.55 ms | 9.03 µs | 3.17 ms | 2,607 | **29.02** |
-| **N13** | 941 | **22.20 ms** | **8.14 µs (-16.9%)** | **2.84 ms** | 2,727 | **28.99** |
+| **N13** | 941 | **22.20 ms** | 8.14 µs (-16.9%) | 2.84 ms | 2,727 | 28.99 |
+| **N14b** | 737 | 22.78 ms | **7.99 µs (-18.4%)** | **2.81 ms** | 2,850 | 28.39 |
 
 ## Current Bottleneck
 
-Across all `Larp-Navi` runs, `card_wait_ms = 0.00 ms` and `present_ms ≈ 0.23–0.45 ms` (FG off). Performance is **100% CPU-bound** on the 6-core Ryzen 5 5600X inside command-list draw recording (`sub_busiest_ms` reduced from `~28–30 ms` down to **`22.20 ms`** at 2,700 draws).
+Across all `Larp-Navi` runs, `card_wait_ms = 0.00 ms` and `present_ms ≈ 0.23–0.45 ms` (FG off). Performance is **100% CPU-bound** on the 6-core Ryzen 5 5600X inside command-list draw recording (`sub_busiest_ms` reduced from `~28–30 ms` down to **`22.2–22.8 ms`** at 2,700–2,850 draws; **`7.99 µs/draw`**).
 
-## Code Changes in `420port` (`v0.3.0-rx5700-navi`)
+## Code Changes in `420port` (`v0.3.1-rx5700-navi`)
 
 - **`crates/larp-gpu/src/draw.rs`:**
-  - `State::stage_lists`: replaced per-call heap allocations for `viewed` and `kinds` with `thread_local!` scratch `Vec` buffers.
+  - `State::stage_lists`: replaced per-call heap allocations for `viewed` and `kinds` with `thread_local!` scratch `Vec` buffers, and deferred `live.begin()`/`seen.begin()`/`Counts` until the first view-heap table.
   - `State::stand` / `bytes_word` / `list_entry`: eliminated duplicate `staged_record(handle)` lookup per table entry.
   - `Retaken` & `half_twins`: replaced O(N×M) linear scans with O(1) `next_bytes` cursor and `built.at` index lookup.
+  - All 4 `PendingMeshDraw` construction sites use `crate::mesh_emu::borrow_com` (guarded by `list.keep`).
 - **`crates/larp-gpu/src/mesh_emu.rs` (`flush_batch`):**
   - Switched `sort_by_key` → `sort_unstable_by_key` (in-place, zero heap allocation).
   - Added `(base, map)` root-call delta caching for compute and graphics passes (invalidated on root signature change).
+  - Wrapped `PendingMeshDraw`'s 4 COM handles in `ManuallyDrop` via `borrow_com` (zero `AddRef`/`Release` per draw).
 - **Build:** `RUSTFLAGS="-C target-cpu=znver3"`, release profile (`lto = "fat"`).
 
 ## Verified NO-GOs

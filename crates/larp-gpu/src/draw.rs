@@ -6436,14 +6436,14 @@ impl State {
                     cap,
                     max_primitives: emu.info.max_primitives,
                     group_bytes: emu.info.group_bytes(),
-                    cs_pso: emu.cs_pso.clone(),
-                    cs_root: emu.cs_root.clone(),
+                    cs_pso: crate::mesh_emu::borrow_com(&emu.cs_pso),
+                    cs_root: crate::mesh_emu::borrow_com(&emu.cs_root),
                     cs_uav_param: emu.cs_uav_param,
                     cs_base_param: emu.cs_base_param,
                     cs_map_param: emu.cs_map_param,
                     cs_binding,
-                    gfx_pso: p.pso.clone(),
-                    gfx_root: p.root.clone(),
+                    gfx_pso: crate::mesh_emu::borrow_com(&p.pso),
+                    gfx_root: crate::mesh_emu::borrow_com(&p.root),
                     gfx_srv_param: emu.gfx_srv_param,
                     gfx_bindings,
                     pre_om: Vec::new(),
@@ -6469,14 +6469,14 @@ impl State {
                         cap,
                         max_primitives: emu.info.max_primitives,
                         group_bytes: emu.info.group_bytes(),
-                        cs_pso: emu.cs_pso.clone(),
-                        cs_root: emu.cs_root.clone(),
+                        cs_pso: crate::mesh_emu::borrow_com(&emu.cs_pso),
+                        cs_root: crate::mesh_emu::borrow_com(&emu.cs_root),
                         cs_uav_param: emu.cs_uav_param,
                         cs_base_param: emu.cs_base_param,
                         cs_map_param: emu.cs_map_param,
                         cs_binding: cs_binding.clone(),
-                        gfx_pso: p.pso.clone(),
-                        gfx_root: p.root.clone(),
+                        gfx_pso: crate::mesh_emu::borrow_com(&p.pso),
+                        gfx_root: crate::mesh_emu::borrow_com(&p.root),
                         gfx_srv_param: emu.gfx_srv_param,
                         gfx_bindings: gfx_bindings.clone(),
                         pre_om: Vec::new(),
@@ -6730,14 +6730,14 @@ impl State {
                 cap,
                 max_primitives: emu.info.max_primitives,
                 group_bytes: emu.info.fast_group_bytes(),
-                cs_pso: fast.cs_pso.clone(),
-                cs_root: fast.cs_root.clone(),
+                cs_pso: crate::mesh_emu::borrow_com(&fast.cs_pso),
+                cs_root: crate::mesh_emu::borrow_com(&fast.cs_root),
                 cs_uav_param: emu.cs_uav_param,
                 cs_base_param: emu.cs_base_param,
                 cs_map_param: emu.cs_map_param,
                 cs_binding,
-                gfx_pso: fast.gfx_pso.clone(),
-                gfx_root: fast.gfx_root.clone(),
+                gfx_pso: crate::mesh_emu::borrow_com(&fast.gfx_pso),
+                gfx_root: crate::mesh_emu::borrow_com(&fast.gfx_root),
                 gfx_srv_param: fast.gfx_srv_param,
                 gfx_bindings,
                 pre_om: Vec::new(),
@@ -7074,14 +7074,14 @@ impl State {
                 cap,
                 max_primitives: emu.info.max_primitives,
                 group_bytes: emu.info.group_bytes(),
-                cs_pso: emu.cs_pso.clone(),
-                cs_root: emu.cs_root.clone(),
+                cs_pso: crate::mesh_emu::borrow_com(&emu.cs_pso),
+                cs_root: crate::mesh_emu::borrow_com(&emu.cs_root),
                 cs_uav_param: emu.cs_uav_param,
                 cs_base_param: emu.cs_base_param,
                 cs_map_param: emu.cs_map_param,
                 cs_binding,
-                gfx_pso: p.pso.clone(),
-                gfx_root: p.root.clone(),
+                gfx_pso: crate::mesh_emu::borrow_com(&p.pso),
+                gfx_root: crate::mesh_emu::borrow_com(&p.root),
                 gfx_srv_param: emu.gfx_srv_param,
                 gfx_bindings,
                 pre_om: Vec::new(),
@@ -7437,26 +7437,7 @@ impl State {
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
-        // Live from here, before any look at a staged view
-        // (`crate::descriptor::stage::Live`): what the lists name and made
-        // readable stands while the state stays live.
-        let live = self.live.begin();
-        self.seen.begin(list, live);
-        // The counts the lists stand under, before any record's slot is
-        // loaded: a count that moves after this is found moved at the next
-        // bind.
-        let now = {
-            let moved = crate::descriptor::stage::moved();
-            self.seen.refreshes_now(list);
-            self.seen.textures_now(list);
-            self.seen.objects_now();
-            Counts {
-                moved,
-                buffers: self.seen.buffers_emptied,
-                textures: self.seen.textures_emptied,
-                objects: self.seen.objects_emptied,
-            }
-        };
+        let mut now: Option<Counts> = None;
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -7478,6 +7459,26 @@ impl State {
                 }
                 continue;
             };
+            // Live from here, before any look at a staged view
+            // (`crate::descriptor::stage::Live`): what the lists name and made
+            // readable stands while the state stays live.
+            let now = *now.get_or_insert_with(|| {
+                let live = self.live.begin();
+                self.seen.begin(list, live);
+                // The counts the lists stand under, before any record's slot is
+                // loaded: a count that moves after this is found moved at the next
+                // bind.
+                let moved = crate::descriptor::stage::moved();
+                self.seen.refreshes_now(list);
+                self.seen.textures_now(list);
+                self.seen.objects_now();
+                Counts {
+                    moved,
+                    buffers: self.seen.buffers_emptied,
+                    textures: self.seen.textures_emptied,
+                    objects: self.seen.objects_emptied,
+                }
+            });
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
             let described = self.table_slots[usize::from(compute)]
