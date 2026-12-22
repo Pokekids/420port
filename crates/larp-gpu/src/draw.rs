@@ -1777,6 +1777,10 @@ impl<T> Picked<T> {
     }
 }
 
+/// Watched ranges up to 16 MiB live in `by_watch` (`BTreeMap`) for O(log N + K)
+/// overlap queries; larger ranges fall into `large_watches` so they never inflate `max_small_watch`.
+const LARGE_WATCH_BYTES: u64 = 16 * 1024 * 1024;
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -1792,8 +1796,13 @@ struct Picks<T = crate::shadow::Shadow> {
     slots: crate::host::FastMap<u32, Picked<T>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
-    /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// The slots of each watched range with length <= `LARGE_WATCH_BYTES`,
+    /// ordered by `(from, to)` for O(log N + K) overlap queries in `name_changed`.
+    by_watch: std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// Maximum length (`to - from`) of any range ever inserted into `by_watch`.
+    max_small_watch: u64,
+    /// Watched ranges with length > `LARGE_WATCH_BYTES` (typically a handful).
+    large_watches: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1819,6 +1828,8 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            max_small_watch: 0,
+            large_watches: Default::default(),
             spans: Default::default(),
             views: 0,
             published: None,
@@ -2041,8 +2052,20 @@ impl<T> Picks<T> {
             return;
         }
         let changes = joined(changes);
-        for (watch, at) in &self.by_watch {
-            if meets(&changes, *watch) {
+        if !self.by_watch.is_empty() {
+            for &(c_from, c_to) in &changes {
+                let lo = c_from.saturating_sub(self.max_small_watch);
+                if lo < c_to {
+                    for (&(_, w_to), at) in self.by_watch.range((lo, 0)..(c_to, 0)) {
+                        if w_to > c_from {
+                            slots.extend(at.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+        for (&watch, at) in &self.large_watches {
+            if meets(&changes, watch) {
                 slots.extend(at.iter().copied());
             }
         }
@@ -2088,10 +2111,17 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
+        if was.watch.1.saturating_sub(was.watch.0) <= LARGE_WATCH_BYTES {
+            if let Some(at) = self.by_watch.get_mut(&was.watch) {
+                at.remove(&slot);
+                if at.is_empty() {
+                    self.by_watch.remove(&was.watch);
+                }
+            }
+        } else if let Some(at) = self.large_watches.get_mut(&was.watch) {
             at.remove(&slot);
             if at.is_empty() {
-                self.by_watch.remove(&was.watch);
+                self.large_watches.remove(&was.watch);
             }
         }
         Some(was)
@@ -2127,7 +2157,15 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let watch_len = picked.watch.1.saturating_sub(picked.watch.0);
+        if watch_len <= LARGE_WATCH_BYTES {
+            if watch_len > self.max_small_watch {
+                self.max_small_watch = watch_len;
+            }
+            self.by_watch.entry(picked.watch).or_default().insert(slot);
+        } else {
+            self.large_watches.entry(picked.watch).or_default().insert(slot);
+        }
         self.slots.insert(slot, picked);
     }
 

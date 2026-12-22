@@ -8,13 +8,13 @@
 
 No game files, savegames, or proprietary DLLs (DirectX 12 Agility SDK or upscaler SDK runtimes) are included in this repository or its releases. You must supply your own legal files and runtime dependencies.
 
-## Highlights (`v0.3.1-rx5700-navi`)
+## Highlights (`v0.4.0-rx5700-btree`)
 
-- **Rebase to Larp-Navi v16.9.1 (RDNA 1):** jumped from **7.88** real FPS (`victory-rx580` archive, `1280×720`) to **29.21** real FPS avg on the 120s route (**51.68** max, **27.23 avg / 22.22 1% low** over a heavy 5-minute free-roam session at **3,564 avg draws/frame**) at **1920×1080** (XeSS Balanced 58%, FG off, full audio, clean character rendering).
-- **Zero-regression CPU & MeshEmu recording patches:**
-  - `crates/larp-gpu/src/draw.rs`: `thread_local!` scratch `Vec`s + lazy `live.begin()`/`seen.begin()`/`Counts` in `State::stage_lists`, removed duplicate `staged_record()` lookups between `bytes_word` and `list_entry`, replaced O(N×M) linear scans in `Retaken` and `half_twins` with O(1) cursor / `built.at` lookups.
-  - `crates/larp-gpu/src/mesh_emu.rs`: `sort_unstable_by_key` in `flush_batch`, `(base, map)` root-call delta caching for compute & graphics passes, and zero-`AddRef`/`Release` `borrow_com` (`ManuallyDrop`) for `PendingMeshDraw` (all 4 sites kept alive by `list.keep`).
-  - Measured at matched draw count (`2,400–3,000` draws): `sub_busiest_ms` dropped **26.38 → 22.78 ms** (**9.79 → 7.99 µs/draw, -18.4%**), `preparing_ms` **3.99 → 2.81 ms**, `present_ms` **0.28 → 0.26 ms**, VRAM **5110/5680 MB**.
+- **Rebase to Larp-Navi v16.9.1 (RDNA 1):** jumped from **7.88** real FPS (`victory-rx580` archive, `1280×720`) to **29.21** real FPS avg on the 120s route (**66.84** max free-roam), and fixed the severe 15-minute `State::heap_buffers` slowdown (**18.64 → 22.89 avg (+22.8%)**, **18.56 → 24.81 median (+33.7%)**, draw-matched **19.52 → 24.03 FPS (-9.63 ms)** over 18,681 frames with `LARP_RECORD_TIMES=1`).
+- **O(log N + K) `Picks::by_watch` index (`crates/larp-gpu/src/draw.rs`):** replaced the O(80,000) linear `FastMap` scan inside the mutex-serialized once-a-frame `State::heap_buffers` pass (which had ballooned to **18.38 ms/frame** after 15 min) with a `BTreeMap` range query + `large_watches` (`> 16 MiB`) split. Unit-tested and verified over 15 minutes with zero errors.
+- **Earlier zero-regression CPU & MeshEmu recording patches (`v0.3.1`):**
+  - `crates/larp-gpu/src/draw.rs`: `thread_local!` scratch `Vec`s + lazy `live.begin()`/`seen.begin()`/`Counts` in `State::stage_lists`, deduplicated `staged_record()` lookups, O(1) cursor / `built.at` lookups.
+  - `crates/larp-gpu/src/mesh_emu.rs`: `sort_unstable_by_key`, `(base, map)` root-call delta caching, and zero-`AddRef`/`Release` `borrow_com` (`ManuallyDrop`) for `PendingMeshDraw`.
 - **Zen 3 Release Build:** compiled with `RUSTFLAGS="-C target-cpu=znver3"` and Fat LTO.
 - **Uncapped Frame Rate & Winning RX 5700 / 5600X Profile (`profiles/rx5700-5600x/`):**
   - `LARP_FRAME_RATE=240`, `LARP_OPT_SKIP_UNTOUCHED_LISTS=1`, `LARP_SUBRENDER_WORKERS=6`, `LARP_COPY_MEMO=1`, `LARP_TEXTURE_AT_CACHE=1`, `LARP_DESCRIPTOR_STRIPES=1`, `LARP_SKIP_NORT_PROBES=1`, `LARP_XMA_PRIORITY=0`, `LARP_MESH_PREP_GROUP=1`, `LARP_DYN_LOD=18,28,0.5,0.5`, `LARP_CROWD_DENSITY=0.10`, `LARP_TRAFFIC_DENSITY=0.15`.
