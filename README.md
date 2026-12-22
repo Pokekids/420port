@@ -20,7 +20,7 @@ No game files, savegames, or proprietary DLLs (DirectX 12 Agility SDK or upscale
   - `LARP_FRAME_RATE=240`, `LARP_OPT_SKIP_UNTOUCHED_LISTS=1`, `LARP_SUBRENDER_WORKERS=6`, `LARP_COPY_MEMO=1`, `LARP_TEXTURE_AT_CACHE=1`, `LARP_DESCRIPTOR_STRIPES=1`, `LARP_SKIP_NORT_PROBES=1`, `LARP_XMA_PRIORITY=0`, `LARP_MESH_PREP_GROUP=1`, `LARP_DYN_LOD=18,28,0.5,0.5`, `LARP_CROWD_DENSITY=0.10`, `LARP_TRAFFIC_DENSITY=0.15`.
   - Sanitized `settings.ini.example` with CPU draw-trim options (`grass_lod=0.25`, `object_detail_distance=0.5`, `small_cull_threshold=4`, `vehicle_hd_count=default`, low shadow/foliage/water tiers).
   - Full measurements and NO-GOs: **[`RX5700_BENCHMARKS.md`](RX5700_BENCHMARKS.md)**.
-- **Frame Generation note:** MVFG 6× is available in the layer, but on RX 5700 it measured **18.58** real FPS vs **25.32** real FPS with FG off (**-26.6%** real FPS, VRAM near cap). Default profile keeps FG off.
+- **Frame Generation note:** on RX 5700 8 GB, **MVFG 3×** (`XeSS Balanced 58%`, clean `v0.3.1` `settings.ini`) measured a locked **60.0–67.6 presented FPS** (`0` dropped frames, `14.7–16.7 ms` median, `VRAM 5289/5555 MB`) with **20.94** real FPS avg (`54.17` max). **MVFG 6×** drops real FPS to **18.58 (-26.6%)** and **XeSS Quality (67%)** pushes VRAM past the ~5.6 GB Windows budget (`40–44` presented FPS). Default `user.env.example` keeps FG off for pure real-FPS testing; enable `LARP_FRAME_GENERATOR=mvfg` + `LARP_FRAME_GENERATION=3x` for smooth 60–67 FPS gameplay.
 
 ## Credits & License
 

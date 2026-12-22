@@ -33,6 +33,10 @@ Measured on real 3D gameplay (not menus) over a scripted 6-phase 120-second rout
 | **N13** | `+ draw.rs` (dedup `staged_record`, O(1) scans) & `mesh_emu.rs` (`sort_unstable_by_key`, root delta) | `draws>=1000` | 3,540 | 27.26 | 27.31 | 18.66 | 41.27 | 36.68 | 3,391 | Heavy driving/cornfield route (+26% draws!), **`sub_busiest=23.66 ms`**, `prep=3.08 ms`, `present=0.23 ms`, `VRAM 5181/5459` |
 | **N14a** | `LARP_SUBRENDER_WORKERS=7` | startup | — | — | — | — | — | — | — | Exited before click during pipeline load — keep `WORKERS=6` |
 | **N14b (5m free-roam)** | `+ borrow_com` (`ManuallyDrop`, 0 `AddRef`), lazy `stage_lists`, `vehicle_hd_count=default` | `draws>=1000` | **7,870** | **27.23** | **27.28** | **22.22** | **51.68** | 36.73 | 3,564 | 5-min real play, **`VRAM 5110/5680 MB`**, `0 errors`, **all-time best µs/draw (`7.99`)!** |
+| **N15a (MVFG 3×)** | **Winning FG profile:** `v0.3.1` + `MVFG 3×` + `XeSS Balanced (58%)` | `draws>=1000` | 2,737 | **20.94** | **21.37** | **17.50** | **54.17** | 47.74 | 3,153 | **`60.0–67.6` presented FPS**, `p99=19.4–21.3 ms`, **`0` late**, **`VRAM 5289/5555 MB`**, **KEPT** |
+| **N15b (MVFG 3× HQ)** | `+ 10 medium GPU gfx opts` + `XeSS Quality (67%)` | `draws>=1000` | 2,474 | 19.44 | 20.14 | 12.23 | 28.69 | 51.43 | 3,576 | `40.0` presented FPS, `VRAM 5701/5670 MB` (**OVER**) — **reverted** |
+| **N16 (MVFG 3× Q)** | Clean `settings.ini` + `XeSS Quality (67%)` + `DSTORAGE=4/SPIN=20` | `draws>=1000` | 2,355 | 18.08 | 17.83 | 13.00 | 83.68 | 55.30 | 3,597 | `42.9–44.1` presented FPS, `VRAM 5610/5596 MB` (**OVER**) — proves `XeSS Quality` breaks 8 GB budget |
+| **N17 (MVFG 3× tune)** | `XeSS Balanced` + `DSTORAGE=4` + `SPIN=20` + `SHARPENING=0.4` | `draws>=1000` | 2,412 | 21.27 | 22.23 | 13.16 | 55.96 | 47.00 | 2,488 | `46.3` presented FPS (`4.5 s` hitch, `VRAM 5814/5609 MB`) — **discarded** |
 
 ### Draw-Matched Comparison (`2,400 ≤ draws ≤ 3,000`)
 
