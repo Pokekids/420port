@@ -1,0 +1,39 @@
+; 420port RX 5700 (RDNA 1) + Ryzen 5 5600X winning profile (N10b)
+; Place under data/<TITLE_ID>/settings.ini (or merge the keys below).
+
+[picture]
+language = de
+frame_rate = 240
+motion_blur = off
+
+[untested]
+desired_fps = 60
+directional_shadow_quality = low
+mirror_quality = low
+particle_quality = low
+decal_quality = low
+deepsurface_quality = low
+grass_lod = 0.25
+object_detail_distance = 0.5
+small_cull_threshold = 4
+hair_simulation_quality = low
+bvh_quality = low
+local_shadow_quality = low
+volumetrics_quality = low
+alpha_transmission = low
+tree_quality = low
+tree_tessellation_enabled = off
+imposter_quality = low
+vehicle_hd_count = 2
+rt_dynamic_shadows = off
+shadow_grass_shadows = low
+shadow_alpha_shadow_quality = low
+shadow_particle_shadows = off
+shadow_soft_shadows = low
+ssro_sample_count = 1
+water_reflection_res_x = 256
+water_reflection_res_y = 128
+water_reflection_ssr = off
+water_simulation_quality = low
+water_surface_wave_sim_quality = low
+water_tessellation_quality = low
