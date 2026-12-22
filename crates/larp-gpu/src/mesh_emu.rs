@@ -1052,7 +1052,7 @@ pub(crate) fn flush_batch(
     for i in 0..n_cs_items {
         cs_order[i] = i;
     }
-    cs_order[..n_cs_items].sort_by_key(|&i| {
+    cs_order[..n_cs_items].sort_unstable_by_key(|&i| {
         (
             windows::core::Interface::as_raw(&items[i].cs_root) as usize,
             windows::core::Interface::as_raw(&items[i].cs_pso) as usize,
@@ -1060,6 +1060,8 @@ pub(crate) fn flush_batch(
     });
     let mut cur_cs_root = 0usize;
     let mut cur_cs_pso = 0usize;
+    let mut cur_cs_base: Option<(u32, u32)> = None;
+    let mut cur_cs_map: Option<(u32, u64)> = None;
     let mut prev_cs: Option<&PendingMeshDraw> = None;
     unsafe {
         for &idx in &cs_order[..n_cs_items] {
@@ -1071,6 +1073,8 @@ pub(crate) fn flush_batch(
             if cur_cs_root != root_raw {
                 l.SetComputeRootSignature(&item.cs_root);
                 cur_cs_root = root_raw;
+                cur_cs_base = None;
+                cur_cs_map = None;
             }
             if cur_cs_pso != pso_raw {
                 l.SetPipelineState(&item.cs_pso);
@@ -1107,10 +1111,16 @@ pub(crate) fn flush_batch(
                 (item.direct_base, bufs.dummy_srv_va)
             };
             if let Some(base_param) = item.cs_base_param {
-                l.SetComputeRoot32BitConstant(base_param, cs_base, 0);
+                if cur_cs_base != Some((base_param, cs_base)) {
+                    l.SetComputeRoot32BitConstant(base_param, cs_base, 0);
+                    cur_cs_base = Some((base_param, cs_base));
+                }
             }
             if let Some(map_param) = item.cs_map_param {
-                l.SetComputeRootShaderResourceView(map_param, cs_map);
+                if cur_cs_map != Some((map_param, cs_map)) {
+                    l.SetComputeRootShaderResourceView(map_param, cs_map);
+                    cur_cs_map = Some((map_param, cs_map));
+                }
             }
             if item.direct_groups != 0 {
                 note_dred(list, || {
@@ -1246,6 +1256,8 @@ pub(crate) fn flush_batch(
     crate::cardzones::own(list, "mesh emulation raster");
     let mut cur_gfx_root = 0usize;
     let mut cur_gfx_pso = 0usize;
+    let mut cur_gfx_base: Option<(u32, u32)> = None;
+    let mut cur_gfx_map: Option<(u32, u64)> = None;
     let mut prev_gfx: Option<&PendingMeshDraw> = None;
     let ib_bytes = (bufs.compact_bytes - COMPACT_IB_OFFSET) as u32;
     unsafe {
@@ -1263,6 +1275,8 @@ pub(crate) fn flush_batch(
             if cur_gfx_root != root_raw {
                 l.SetGraphicsRootSignature(&item.gfx_root);
                 cur_gfx_root = root_raw;
+                cur_gfx_base = None;
+                cur_gfx_map = None;
             }
             if cur_gfx_pso != pso_raw {
                 l.SetPipelineState(&item.gfx_pso);
@@ -1301,8 +1315,14 @@ pub(crate) fn flush_batch(
                 } else {
                     (item.direct_base, bufs.dummy_srv_va)
                 };
-                l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, gfx_base, 0);
-                l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, gfx_map);
+                if cur_gfx_base != Some((fast.gfx_base_param, gfx_base)) {
+                    l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, gfx_base, 0);
+                    cur_gfx_base = Some((fast.gfx_base_param, gfx_base));
+                }
+                if cur_gfx_map != Some((fast.gfx_map_param, gfx_map)) {
+                    l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, gfx_map);
+                    cur_gfx_map = Some((fast.gfx_map_param, gfx_map));
+                }
             }
             if skip_draw() {
                 continue;

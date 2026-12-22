@@ -7583,7 +7583,7 @@ impl State {
                     kinds.extend(
                         twins
                             .iter()
-                            .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))),
+                            .map(|(k, ..)| built.at.get(*k as usize).and_then(|&a| usize::from(a).checked_sub(1)).and_then(|i| built.entries.get(i)).map(|&e| entry_kind(e))),
                     );
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
@@ -7867,13 +7867,14 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let rec = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
+                let entry = match rec.as_ref().and_then(|r| bytes_word(list, host, r)) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept, rec)?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -7908,10 +7909,12 @@ impl State {
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
+            let mut next_bytes = 0usize;
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
-                // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&(k as TableSlot)) {
+                // (Bytes named by their place lie there for the run, in entries' order.)
+                if built.bytes.get(next_bytes) == Some(&(k as TableSlot)) {
+                    next_bytes += 1;
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -7919,8 +7922,9 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
+                let rec = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept, rec);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -8027,10 +8031,11 @@ impl State {
         was_bytes: bool,
     ) {
         use crate::tablefill::{self, N};
+        let rec = title.and_then(|_| crate::descriptor::staged_record(handle));
         let found = if was_bytes {
-            bytes_word(list, host, handle)
+            rec.as_ref().and_then(|r| bytes_word(list, host, r))
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None, rec)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -8220,6 +8225,7 @@ impl State {
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
+        record: Option<crate::descriptor::Record>,
     ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
@@ -8248,7 +8254,6 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -9568,9 +9573,8 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
-    let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
