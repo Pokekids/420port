@@ -873,7 +873,21 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let [mut before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        // The cascades' depth texture keeps its contents over the frame (`crate::keptatlas`).
+        if crate::keptatlas::on() && r.sub == WHOLE && crate::resource::cascade_atlas(resource) {
+            let none = r.layout.map(|l| l == LAYOUT_UNDEFINED);
+            let rest = (LAYOUT_GENERIC_READ, ACCESS_COMMON, SYNC_ALL);
+            match crate::keptatlas::KEPT.barrier(
+                windows::core::Interface::as_raw(&copy.texture) as usize,
+                none[0],
+                none[1],
+            ) {
+                crate::keptatlas::Entry::AsIs => {}
+                crate::keptatlas::Entry::FromRest => before = rest,
+                crate::keptatlas::Entry::ToRest => after = rest,
+            }
+        }
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
