@@ -546,12 +546,17 @@ mod sampler {
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
+                let shared_mb = g[1][1] >> 20;
+                rows.push(line(
+                    "VRAM",
+                    format!("{:.1} / {:.1} / {:.1} GB  (+{} MB shared)", gb(g[0][1]), gb(target), gb(g[0][0]), shared_mb),
+                    over(g[0]),
+                ));
                 memory(&mut rows, g[0][0], g[0][1]);
-                if g[1][1] >= 1 << 29 {
+                if g[1][1] > 0 {
                     rows.push(line(
                         larp_core::i18n::text("perf.shared"),
-                        format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
+                        format!("{shared_mb} MB / {:.1} GB", gb(g[1][0])),
                         over(g[1]),
                     ));
                 }

@@ -35,6 +35,15 @@ pub(super) struct Start {
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
+const DENSITY_STEPS: &[(&str, &str)] = &[
+    ("0.10", "10%"),
+    ("0.25", "25%"),
+    ("0.50", "50%"),
+    ("0.75", "75%"),
+    ("1.00", "100%"),
+    ("1.25", "125%"),
+    ("1.50", "150%"),
+];
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
@@ -134,6 +143,24 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
         first: None,
+    },
+    Start {
+        key: "crowd_density",
+        store: Store::Menu,
+        values: DENSITY_STEPS,
+        first: None,
+    },
+    Start {
+        key: "traffic_density",
+        store: Store::Menu,
+        values: DENSITY_STEPS,
+        first: None,
+    },
+    Start {
+        key: "cascade_turns",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_CASCADE_TURNS"),
     },
     Start {
         key: "panel_scale",
@@ -293,6 +320,23 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
     }
+    if o.key == "crowd_density" || o.key == "traffic_density" {
+        let now = if o.key == "crowd_density" {
+            crate::population::crowd()
+        } else {
+            crate::population::traffic()
+        };
+        return o
+            .values
+            .iter()
+            .enumerate()
+            .min_by(|(_, (a, _)), (_, (b, _))| {
+                let da = (a.parse::<f32>().unwrap_or(1.0) - now).abs();
+                let db = (b.parse::<f32>().unwrap_or(1.0) - now).abs();
+                da.total_cmp(&db)
+            })
+            .map_or(4, |(idx, _)| idx);
+    }
     match o.store {
         Store::Menu => menu::value(s, o.key)
             .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
@@ -341,6 +385,17 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
         println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "crowd_density" || o.key == "traffic_density" {
+        let v = value.parse::<f32>().ok();
+        if o.key == "crowd_density" {
+            crate::population::set_crowd(v);
+        } else {
+            crate::population::set_traffic(v);
+        }
+        menu::set_value(s, o.key, Some(value));
+        println!("settings       menu: {} -> {} (live)", o.key, name(o.values[to].1));
         return;
     }
     match o.store {
