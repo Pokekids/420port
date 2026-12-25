@@ -16,8 +16,169 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 use opus_pure::OpusDecoder;
+use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+
+const OPUS_RESET_STATE: i32 = 4028;
+
+type OpusCreateFn = unsafe extern "C" fn(fs: i32, channels: i32, error: *mut i32) -> *mut c_void;
+type OpusDestroyFn = unsafe extern "C" fn(st: *mut c_void);
+type OpusDecodeFloatFn = unsafe extern "C" fn(
+    st: *mut c_void,
+    data: *const u8,
+    len: i32,
+    pcm: *mut f32,
+    frame_size: i32,
+    decode_fec: i32,
+) -> i32;
+type OpusCtlFn = unsafe extern "C" fn(st: *mut c_void, request: i32, ...) -> i32;
+
+struct OpusApi {
+    create: OpusCreateFn,
+    destroy: OpusDestroyFn,
+    decode_float: OpusDecodeFloatFn,
+    ctl: OpusCtlFn,
+}
+
+// SAFETY: loaded function pointers in a pinned DLL module are valid for process lifetime.
+unsafe impl Send for OpusApi {}
+unsafe impl Sync for OpusApi {}
+
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+}
+
+fn load_opus_dll() -> Option<OpusApi> {
+    let mut candidates: Vec<Vec<u16>> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let mut p: Vec<u16> = dir.join("opus.dll").to_string_lossy().encode_utf16().collect();
+        p.push(0);
+        candidates.push(p);
+    }
+    let mut bare: Vec<u16> = "opus.dll".encode_utf16().collect();
+    bare.push(0);
+    candidates.push(bare);
+    for path in candidates {
+        // SAFETY: NUL-terminated UTF-16 path.
+        let module = unsafe { LoadLibraryW(path.as_ptr()) };
+        if module.is_null() {
+            continue;
+        }
+        // SAFETY: symbol names are NUL-terminated ASCII C exports from libopus.
+        unsafe {
+            let create = GetProcAddress(module, c"opus_decoder_create".as_ptr().cast());
+            let destroy = GetProcAddress(module, c"opus_decoder_destroy".as_ptr().cast());
+            let decode_float = GetProcAddress(module, c"opus_decode_float".as_ptr().cast());
+            let ctl = GetProcAddress(module, c"opus_decoder_ctl".as_ptr().cast());
+            if !create.is_null() && !destroy.is_null() && !decode_float.is_null() && !ctl.is_null() {
+                return Some(OpusApi {
+                    create: std::mem::transmute::<*mut c_void, OpusCreateFn>(create),
+                    destroy: std::mem::transmute::<*mut c_void, OpusDestroyFn>(destroy),
+                    decode_float: std::mem::transmute::<*mut c_void, OpusDecodeFloatFn>(decode_float),
+                    ctl: std::mem::transmute::<*mut c_void, OpusCtlFn>(ctl),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn opus_api() -> Option<&'static OpusApi> {
+    static API: OnceLock<Option<OpusApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        let mode = std::env::var("LARP_OPUS_BACKEND").unwrap_or_default();
+        let force_pure = matches!(mode.trim().to_ascii_lowercase().as_str(), "pure" | "0" | "off" | "false");
+        if force_pure {
+            tracing::info!(backend = "opus-pure", env = "LARP_OPUS_BACKEND=pure", "audio decoder backend selected");
+            return None;
+        }
+        match load_opus_dll() {
+            Some(api) => {
+                tracing::info!(backend = "native-opus.dll (AVX2)", "audio decoder backend selected");
+                Some(api)
+            }
+            None => {
+                tracing::info!(backend = "opus-pure (fallback: opus.dll not found)", "audio decoder backend selected");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+struct NativeOpus {
+    api: &'static OpusApi,
+    st: *mut c_void,
+    channels: usize,
+}
+
+// SAFETY: each `OpusDecoder*` instance is exclusively owned by its `Stream` inside a `Mutex`.
+unsafe impl Send for NativeOpus {}
+
+impl Drop for NativeOpus {
+    fn drop(&mut self) {
+        if !self.st.is_null() {
+            // SAFETY: valid handle created by `self.api.create`.
+            unsafe { (self.api.destroy)(self.st) };
+        }
+    }
+}
+
+enum Decoder {
+    Native(NativeOpus),
+    Pure(OpusDecoder),
+}
+
+impl Decoder {
+    fn new(sample_rate: i32, channels: usize) -> Option<Self> {
+        if let Some(api) = opus_api() {
+            let mut err = 0i32;
+            // SAFETY: valid out pointer for `err`, `channels` validated in 1..=2.
+            let st = unsafe { (api.create)(sample_rate, channels as i32, &mut err) };
+            if err == 0 && !st.is_null() {
+                return Some(Self::Native(NativeOpus { api, st, channels }));
+            }
+        }
+        OpusDecoder::new(sample_rate, channels).ok().map(Self::Pure)
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Native(d) => d.channels,
+            Self::Pure(d) => d.channels(),
+        }
+    }
+
+    fn reset_state(&mut self) {
+        match self {
+            Self::Native(d) => {
+                // SAFETY: valid handle and zero-arg ctl request `OPUS_RESET_STATE`.
+                unsafe { (d.api.ctl)(d.st, OPUS_RESET_STATE) };
+            }
+            Self::Pure(d) => {
+                let _ = d.reset_state();
+            }
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], frame_size: usize, out: &mut [f32]) -> Result<usize, ()> {
+        match self {
+            Self::Native(d) => {
+                let len = i32::try_from(packet.len()).map_err(|_| ())?;
+                // SAFETY: valid handle, packet slice, and caller-sized float output buffer.
+                let n = unsafe {
+                    (d.api.decode_float)(d.st, packet.as_ptr(), len, out.as_mut_ptr(), frame_size as i32, 0)
+                };
+                if n >= 0 { Ok(n as usize) } else { Err(()) }
+            }
+            Self::Pure(d) => d.decode(packet, frame_size, out).map_err(|_| ()),
+        }
+    }
+}
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -386,7 +547,7 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 /// An active stream: its Opus decoder (decoding kinds) and its converter
 /// (converting kinds).
 struct Stream {
-    decoder: Option<OpusDecoder>,
+    decoder: Option<Decoder>,
     converter: Option<Converter>,
 }
 
@@ -398,7 +559,7 @@ impl Stream {
         let channels = channels as usize;
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
+            _ => Some(Decoder::new(48_000, channels)?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
         Some(Stream { decoder, converter })
@@ -408,7 +569,7 @@ impl Stream {
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
         if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
+            d.reset_state();
         }
         if let Some(c) = &mut self.converter
             && !decoder_only
@@ -659,7 +820,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
 /// Decodes one Opus packet into `pcm`, returning the requested frame slice
 /// (`first_frame..`, at most `max_frames` frames), or `None` on a bad packet.
 fn decode_into_scratch<'a>(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
     packet: &[u8],
     pcm: &'a mut Vec<f32>,
     first_frame: u32,
@@ -679,7 +840,7 @@ fn decode_into_scratch<'a>(
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,
@@ -1302,7 +1463,7 @@ mod tests {
         let mut packet = [0u8; 1500];
         let n = encoder.encode(&tone, 960, &mut packet).unwrap();
 
-        let mut decoder = OpusDecoder::new(48_000, 1).unwrap();
+        let mut decoder = Decoder::new(48_000, 1).unwrap();
         let mut scratch = Vec::new();
         let first_len = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 0, 960)
             .expect("first decode")
