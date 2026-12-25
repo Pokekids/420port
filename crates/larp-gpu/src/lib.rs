@@ -133,6 +133,7 @@ mod safecopy;
 mod staging;
 mod ambient;
 mod mesh_emu;
+pub mod keptatlas;
 mod benchmark;
 #[cfg(feature = "diagnostics")]
 mod nullviews;

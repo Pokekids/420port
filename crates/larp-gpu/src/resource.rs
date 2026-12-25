@@ -349,6 +349,15 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 6 == 6
 }
 
+/// Whether `this` is the sun cascades' depth atlas (`crate::keptatlas::is_atlas`).
+pub(crate) fn cascade_atlas(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let d = &resource(this).desc;
+    crate::keptatlas::is_atlas(d.format, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.flags & 2 != 0)
+}
+
 /// The colour twin of a depth texture the title also writes as unordered
 /// access. The console allows both on one texture; the host gives a depth
 /// texture no unordered access, so shaders write a colour texture of the
