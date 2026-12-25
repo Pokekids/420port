@@ -118,6 +118,7 @@ pub mod regions;
 mod residency;
 pub mod resource;
 pub mod root;
+mod spared;
 pub mod rootsize;
 mod rt;
 mod sampler;

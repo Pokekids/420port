@@ -543,6 +543,16 @@ fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
     (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
 }
 
+/// The fog laid over the picture (`shaders/replace/577248728544d74b.compute.hlsl`,
+/// ported from LumeGX-RDNA1 commit `bf92734a92839a1945b823026191f3876e3592f3`, GPL-3.0).
+const FOG_APPLY: &str = "577248728544d74b";
+
+/// Whether the replacement at `path` is left where it is for the title's own program: the fog's
+/// with `fog` false (`LARP_FOG_APPLY=0`).
+fn left_out(path: &Path, fog: bool) -> bool {
+    !fog && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(FOG_APPLY))
+}
+
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -559,6 +569,10 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash)) && !lumegx_left_out(name, &lumegx.on)
     });
     paths.sort();
+    if !crate::perf_flags::speed_on("LARP_FOG_APPLY") {
+        tracing::info!("shader replacements: the fog is laid over the picture by the title's own program (LARP_FOG_APPLY=0)");
+        paths.retain(|p| !left_out(p, false));
+    }
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -1733,6 +1747,13 @@ mod env_tests {
         for name in ["191ecaed66eea3b1.compute.dxil", "07c93bfb77fecebb.compute.interface", "README.md", "x"] {
             assert!(!lumegx_left_out(name, &none) && !lumegx_left_out(name, &all), "{name}");
         }
+    }
+
+    #[test]
+    fn the_fogs_program_alone_is_left_out() {
+        let fog = std::path::Path::new("x/577248728544d74b.compute.dxil");
+        let other = std::path::Path::new("x/002e93a6cc2aa355.compute.dxil");
+        assert!(super::left_out(fog, false) && !super::left_out(fog, true) && !super::left_out(other, false));
     }
 
     #[test]

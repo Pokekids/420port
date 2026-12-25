@@ -13,6 +13,12 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
+/// Whether a speed optimization flag is on (default ON unless `0` or `off`).
+#[inline]
+pub(crate) fn speed_on(var: &str) -> bool {
+    flag_on(std::env::var_os(var).as_deref())
+}
+
 /// Whether a flag's value leaves its optimization on: unset, or anything but
 /// `0` / `off`. The value is trimmed first: `set LARP_OPT_COPY_BATCH=0 ` in a
 /// `.cmd` keeps the space, and the switch must still turn the path off.

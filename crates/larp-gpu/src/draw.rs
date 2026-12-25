@@ -4886,6 +4886,13 @@ impl State {
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let cs_hash = p.stages.first().map(|s| s.shader.hash.as_str()).unwrap_or("");
+        if crate::spared::bakes(cs_hash) && ![x, y, z].contains(&0) {
+            let views = self.spared_views(p);
+            if crate::spared::baked(&views, [x, y, z]) {
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -4964,6 +4971,13 @@ impl State {
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
         order_after_dispatch(list, p);
+        if crate::spared::first_plane() {
+            if crate::spared::redraw(cs_hash) {
+                list.first_redraw(Some(crate::spared::written(&self.spared_views(p))));
+            } else {
+                list.first_redraw(None);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -4978,6 +4992,35 @@ impl State {
             self.host_pipeline = 0;
             self.sent.begin(true);
         }
+    }
+
+    /// Collects the bound compute views for `crate::spared` (`LARP_CURVE_ONCE`, `LARP_FIRST_PLANE`).
+    /// Only called for the specific tone-curve bake and material-depth redraw dispatches.
+    fn spared_views(&self, p: &HostPipeline) -> Vec<(&'static str, u8, u32, View)> {
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for u in &t.used {
+            let Some(root) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                continue;
+            };
+            match (u.root, root) {
+                (RootType::Table, &Root::Table(table)) => {
+                    let title_handle = table + u64::from(u.table_offset_dwords) * 4;
+                    if let Some(view) = crate::descriptor::view(title_handle) {
+                        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                        out.push(("table", u.slot, u.table_offset_dwords / 8, view));
+                    }
+                }
+                (RootType::Descriptor, &Root::View(at, size)) => {
+                    let len = if size == 0 { u32::MAX } else { u32::try_from(size).unwrap_or(u32::MAX) };
+                    out.push(("root", u.slot, 0, View::Constant(at, len)));
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Zero-clears all auxiliary 2D UAVs of `CS_ScreenProbes_TemporalResolve` (everything except `LIGHT`)
@@ -9378,6 +9421,9 @@ impl State {
         };
         if kind == DISPATCH {
             order_after_dispatch(list, p);
+            if crate::spared::first_plane() {
+                list.first_redraw(None);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
