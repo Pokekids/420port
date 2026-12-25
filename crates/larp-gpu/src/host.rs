@@ -15469,10 +15469,6 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    crate::pager::hollow::fill(src as usize, len);
-    if !in_place {
-        crate::pager::hollow::fill(dst as usize, len);
-    }
     // In place, with no call into the system (`crate::safecopy`), where
     // the source is known readable; else the kernel, as before.
     if in_place && crate::safecopy::read(src, dst, len) {
@@ -15482,21 +15478,14 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
         crate::safecopy::not_in_place(0, len);
         crate::safecopy::step_read(crate::safecopy::how::TITLE_DST);
     }
-    let rpm = || {
-        let mut done = 0;
-        // SAFETY: the destination is mapped writable memory of `len` bytes; the
-        // kernel checks the source.
-        // (timed with `crate::vmcalls` in diagnostics builds)
-        crate::vmcalls::timed(
-            || unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) },
-            |_| crate::vmcalls::Vm::Read,
-        ) != 0
-    };
-    if rpm() {
-        return true;
-    }
-    let dst_range = if in_place { (0, 0) } else { (dst as usize, len) };
-    crate::pager::hollow::with_whole([(src as usize, len), dst_range], rpm).unwrap_or(false)
+    let mut done = 0;
+    // SAFETY: the destination is mapped writable memory of `len` bytes; the
+    // kernel checks the source.
+    // (timed with `crate::vmcalls` in diagnostics builds)
+    crate::vmcalls::timed(
+        || unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) },
+        |_| crate::vmcalls::Vm::Read,
+    ) != 0
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -15562,11 +15551,7 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     };
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
-    crate::pager::hollow::fill(dst as usize, len);
-    if len == 0
-        || write(dst as usize, len)
-        || crate::pager::hollow::with_whole([(dst as usize, len)], || write(dst as usize, len)).unwrap_or(false)
-    {
+    if len == 0 || write(dst as usize, len) {
         return true;
     }
     let mut all = true;

@@ -16,7 +16,6 @@ pub mod logging;
 pub mod pad;
 pub mod phase;
 pub mod policy;
-pub mod refused;
 pub mod runinfo;
 pub mod switch;
 
