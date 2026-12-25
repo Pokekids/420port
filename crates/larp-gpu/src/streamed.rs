@@ -141,7 +141,9 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title, "a placement");
     }
-    give_up(&given);
+    let (left, decommitted) = crate::pager::hollow::empty(&given);
+    crate::mips::given_up(decommitted, 0, 0);
+    give_up(&left);
 }
 
 /// The content of `pages` (title memory, committed; sorted, apart) goes back

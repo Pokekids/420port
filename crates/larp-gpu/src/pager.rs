@@ -109,8 +109,8 @@
 //! in that memory end with it (`crate::rt::released`). Mip levels hold no
 //! range of the arena: they are held under handles (`crate::mips`). A
 //! loaded texture's bytes come with its chunk and go to the card under a
-//! handle at the place; the pages that hold nothing else stay handed out
-//! and committed, their content given up (`crate::streamed::placed`). Where
+//! handle at the place; the pages that hold nothing else stay handed out,
+//! and go back to the system ([`hollow`], `crate::streamed::placed`). Where
 //! the title's pager would have unmapped pages of window B, the texture
 //! events hear it (`crate::texevents::unmapped`).
 //!
@@ -131,6 +131,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+
+pub(crate) mod hollow;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -853,6 +855,9 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    /// By a live block's first page: the bytes of it decommitted since
+    /// ([`hollow`]).
+    holes: BTreeMap<u32, usize>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -893,6 +898,7 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            holes: BTreeMap::new(),
             counted: 0,
         }
     }
@@ -940,12 +946,12 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let (resting, buddy, holes) = (&mut self.resting, &mut self.buddy, &mut self.holes);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                Self::decommit_at(base, holes, page, committed);
                 buddy.give(page, order);
             },
         );
@@ -979,11 +985,11 @@ impl State {
     /// to the free ones, go back to the system. Refused (said): they stay
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
+    fn decommit(&mut self, page: u32, pages: u32) {
+        Self::decommit_at(self.base, &mut self.holes, page, pages);
     }
 
-    fn decommit_at(base: usize, page: u32, pages: u32) {
+    fn decommit_at(base: usize, holes: &mut BTreeMap<u32, usize>, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
@@ -1002,7 +1008,12 @@ impl State {
             return;
         }
         add(DECOMMITS, 1);
-        COMMITTED.fetch_sub(len as u64, Relaxed);
+        let gone = holes.remove(&page).unwrap_or(0);
+        if gone != 0 {
+            hollow::clear(at, len);
+        }
+        let back = len - gone.min(len);
+        COMMITTED.fetch_sub(back as u64, Relaxed);
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`

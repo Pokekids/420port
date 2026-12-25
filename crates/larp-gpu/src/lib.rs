@@ -133,6 +133,8 @@ mod safecopy;
 mod staging;
 mod ambient;
 mod mesh_emu;
+#[cfg(feature = "diagnostics")]
+pub mod bigblocks;
 pub mod keptatlas;
 mod benchmark;
 #[cfg(feature = "diagnostics")]
