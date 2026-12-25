@@ -247,11 +247,37 @@ fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
 }
 
+/// What a staging slot that shows `resource` by `view` is made null as when the
+/// view ends (`super::host::null_for`, ported from LumeGX-RDNA1 `c578e6a7`, GPL-3.0).
+fn null_after(view: &View, resource: Option<&ID3D12Resource>) -> Option<View> {
+    // SAFETY: a plain query of a live resource.
+    let dimension = unsafe { resource?.GetDesc() }.Dimension;
+    let buffer = dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    let placed = |written, desc: &Option<[u32; 10]>| {
+        let (mut of, mut words) = ([0u32; 14], [0u32; 16]);
+        of[0] = dimension.0 as u32;
+        words[1] = if buffer { 1 } else { 4 };
+        if let Some(desc) = desc {
+            words[..10].copy_from_slice(desc);
+        }
+        View::Placed(written, of, words)
+    };
+    match view {
+        View::Constant(..) => Some(View::Constant(0, 0)),
+        View::Shader(_, desc) => Some(placed(false, desc)),
+        View::Unordered(_, _, desc) => Some(placed(true, desc)),
+        View::Placed(..) => Some(view.clone()),
+        _ => None,
+    }
+}
+
 /// A host view in a staging slot, with the host resource it shows. Its
 /// slot is given back and its resource let go when its kept view is
-/// dropped, which only the order of lists does ([`retire`]).
+/// dropped, which only the order of lists does ([`retire`]). The slot is made
+/// null first so no list may read freed memory.
 pub(crate) struct Staged {
     slot: u32,
+    null: Option<View>,
     /// The slot's index in its heap.
     index: u32,
     resource: Option<ID3D12Resource>,
@@ -268,6 +294,10 @@ unsafe impl Sync for Staged {}
 impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
+            if let Some(null) = &self.null {
+                super::host::null_for(null, cpu(heap, self.slot));
+                super::host::write_shift(heap.shifts.as_deref(), heap.base + self.slot, 0);
+            }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -1832,8 +1862,10 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         t.side.twin.is_none()
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
+    let null_view = null_after(&view, resource.as_ref());
     let staged = Staged {
         slot,
+        null: null_view,
         index: heap.base + slot,
         resource,
         #[cfg(feature = "diagnostics")]
@@ -2626,6 +2658,7 @@ mod tests {
         Arc::new(Kept {
             staged: Staged {
                 slot: 0,
+                null: None,
                 index: 0,
                 resource: None,
                 #[cfg(feature = "diagnostics")]
