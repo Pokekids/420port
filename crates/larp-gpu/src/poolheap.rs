@@ -473,6 +473,32 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             );
         }
     }
+    // `LARP_CASCADE_TURNS=1`: the sun cascades' depth atlas keeps its contents across frames
+    // (`crate::keptatlas`), so it must share no memory in the alias pool.
+    if crate::keptatlas::on() {
+        let alone: Vec<bool> = ones
+            .iter()
+            .map(|o| {
+                crate::keptatlas::is_atlas(
+                    o.desc.Format.0 as u32,
+                    o.desc.Width,
+                    o.desc.Height,
+                    o.desc.DepthOrArraySize,
+                    o.desc.MipLevels,
+                    (o.desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0,
+                )
+            })
+            .collect();
+        packing::keep_apart(&mut shares, &alone);
+        for one in ones.iter().zip(&alone).filter(|(_, alone)| **alone).map(|(one, _)| one) {
+            tracing::info!(
+                "alias pool: the sun cascades' depth atlas, {}x{}, shares its {} MB with nothing (LARP_CASCADE_TURNS)",
+                one.desc.Width,
+                one.desc.Height,
+                one.size >> 20
+            );
+        }
+    }
     // Best-Order-RT-Packer (ported from LumeGX-RDNA1 `53dc2b14`, GPL-3.0): tries up to 400 orders
     // per heap and keeps the lowest top (never worse than largest-first).
     let start = std::time::Instant::now();
