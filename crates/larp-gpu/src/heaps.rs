@@ -60,9 +60,28 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
+/// Smaller heap size for `LARP_SMALL_HEAPS` (default ON; `0`/`off` for 128/64 MiB),
+/// ported from LumeGX-RDNA1 commit `53dc2b14bc8c7dc380d091b5fca76834e9c8e542` (GPL-3.0).
+/// Avoids 50-80 ms commit stalls on 128 MiB PC heaps and reduces VRAM/shared waste on 8 GB cards.
+const SMALL_HEAP: u64 = 32 << 20;
 const MOST: u64 = 32 << 20;
 
+fn small_heaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_SMALL_HEAPS",
+        "32 MiB heaps for placed buffers in PC memory and on <=8 GiB cards",
+    )
+}
+
 fn heap_size_for(kind: Kind, physical: u64) -> u64 {
+    if small_heaps() {
+        if kind != Kind::Card || (physical != 0 && physical < (10 << 30)) {
+            return SMALL_HEAP;
+        }
+        return HEAP;
+    }
     if kind == Kind::Card && physical != 0 && physical < (10 << 30) { 64 << 20 } else { HEAP }
 }
 

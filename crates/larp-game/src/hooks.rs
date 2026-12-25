@@ -309,6 +309,10 @@ pub struct Capacities {
     /// draws on it; `xmem_allocator_alloc_or_break` breaks when no free
     /// range fits.
     pub wc_heap: [(usize, u64); 2],
+    /// The size of the title's heap of arena 4 in the same two rows: committed whole at the start,
+    /// with no code found that allocates from it. A size of 0 gives the arena the object the title
+    /// makes for its arenas of no size (1, 3, 6 to 8), which hands out nothing (`LARP_SPARE_HEAP`).
+    pub spare_heap: [(usize, u64); 2],
     /// `g_mem_wc_heap_allocator`, that heap's allocator object: +48 the
     /// heap's size, +88 the bytes handed out (what its entry +0x60
     /// returns), +128 the largest allocation made.
@@ -1789,6 +1793,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     subrender: Some(&crate::subrender::SUBRENDER),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
+        spare_heap: [(0x618_6278, 0x0C20_0000), (0x618_62C8, 0x2330_0000)],
         wc_heap_allocator: 0x71C_2808,
         // Four pushes and the frame's allocation.
         wc_heap_alloc: Function {

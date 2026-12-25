@@ -2509,6 +2509,12 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // `LARP_SMALL_POOL` (ported from LumeGX-RDNA1 `53dc2b14`, GPL-3.0): small textures placed in
+    // kept 4 MiB heaps instead of committed one by one.
+    // SAFETY: a plain query on a live device.
+    let info = in_pool.is_none().then(|| unsafe { host.device.GetResourceAllocationInfo(0, &[plain]) });
+    let small = info.is_some_and(|i| i.SizeInBytes <= crate::smallpool::PLACE) && crate::smallpool::on();
+    let placed = small && info.is_some_and(|i| crate::smallpool::fits(plain.Flags, plain.SampleDesc.Count, &i));
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2546,6 +2552,29 @@ fn host_texture(
                         );
                     });
                 }
+            }
+        }
+        if placed {
+            let _zone = larp_tracy::zone!("host texture: placed among the small ones");
+            let small_tex = crate::smallpool::texture(&host.device, |small_heap, offset| {
+                let mut texture: Option<ID3D12Resource> = None;
+                // SAFETY: as the committed creation below, in a place of a live heap.
+                unsafe {
+                    device.CreatePlacedResource2(
+                        small_heap,
+                        offset,
+                        &desc1,
+                        D3D12_BARRIER_LAYOUT(state as i32),
+                        clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                        (!formats.is_empty()).then_some(formats.as_slice()),
+                        &mut texture,
+                    )?;
+                }
+                Ok(texture)
+            });
+            if small_tex.is_some() {
+                pooled.set(true);
+                return Ok(small_tex);
             }
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
@@ -2586,6 +2615,9 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
+                if small {
+                    crate::smallpool::hold(&t);
+                }
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
                 if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
                     crate::residency::set_resource(&host.device, &t, priority);

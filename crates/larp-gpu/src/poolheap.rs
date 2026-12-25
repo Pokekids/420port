@@ -458,31 +458,52 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-    let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
+    // `LARP_ALIAS_OWN`: the scene's copy for water and glass shares no memory in the alias pool
+    // (ported from LumeGX-RDNA1 commit `53dc2b14bc8c7dc380d091b5fca76834e9c8e542`, GPL-3.0).
+    if copy_apart() {
+        let alone = read_next_frame(&ones.iter().map(|o| o.desc).collect::<Vec<_>>());
+        packing::keep_apart(&mut shares, &alone);
+        for one in ones.iter().zip(&alone).filter(|(_, alone)| **alone).map(|(one, _)| one) {
+            tracing::info!(
+                "alias pool: the scene's copy for water and glass, {}x{} with {} levels, shares its {} MB with nothing (LARP_ALIAS_OWN)",
+                one.desc.Width,
+                one.desc.Height,
+                one.desc.MipLevels,
+                one.size >> 20
+            );
         }
     }
+    // Best-Order-RT-Packer (ported from LumeGX-RDNA1 `53dc2b14`, GPL-3.0): tries up to 400 orders
+    // per heap and keeps the lowest top (never worse than largest-first).
+    let start = std::time::Instant::now();
+    let heaps_n = if one_heap { 1 } else { 3 };
+    let mut tops = vec![0u64; heaps_n];
+    let mut largest_first = 0u64;
+    let mut alignments = vec![PAGE as u64; heaps_n];
+    let mut offsets = vec![0u64; ones.len()];
+    for (heap, top) in tops.iter_mut().enumerate() {
+        let here: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].heap == heap).collect();
+        alignments[heap] = here.iter().map(|&i| ones[i].alignment).max().unwrap_or(PAGE as u64);
+        let items: Vec<packing::Item> =
+            here.iter().map(|&i| packing::Item { size: ones[i].size, alignment: ones[i].alignment }).collect();
+        let sub_shares: Vec<Vec<bool>> =
+            here.iter().map(|&i| here.iter().map(|&j| shares[i][j]).collect()).collect();
+        if let Some(packed) = packing::pack(&items, &sub_shares) {
+            *top = packed.top;
+            largest_first += packed.largest_first;
+            for (&i, &at) in here.iter().zip(&packed.offsets) {
+                offsets[i] = at;
+            }
+        }
+    }
+    tracing::info!(
+        "alias pool: {} members packed in {} ms: {} MB of heap ({} MB largest-first alone) over {} MB of title pages",
+        ones.len(),
+        start.elapsed().as_millis(),
+        tops.iter().sum::<u64>() >> 20,
+        largest_first >> 20,
+        (by_page.len() * PAGE) >> 20,
+    );
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -490,9 +511,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+    for (n, &raw_top) in tops.iter().enumerate() {
+        let top = raw_top.max(PAGE as u64).next_multiple_of(PAGE as u64);
+        let alignment = alignments[n];
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: top.next_multiple_of(alignment),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -503,6 +524,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         // SAFETY: plain creation.
         let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
         let Some(heap) = made.as_ref().ok().and(heap) else {
+            if insists()
+                && made.as_ref().err().is_some_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY)
+            {
+                tracing::warn!(
+                    bytes = desc.SizeInBytes,
+                    "alias pool: heap refused (E_OUTOFMEMORY), will retry instead of individual targets (LARP_POOL_INSIST)"
+                );
+                return Err(Why::Busy);
+            }
             tracing::warn!(
                 error = ?made.err(),
                 bytes = desc.SizeInBytes,
@@ -545,6 +575,189 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places, released: Vec::new() })
+}
+
+/// `LARP_POOL_INSIST` (default ON): retry a refused alias-pool heap instead of falling back
+/// to individual committed resources. Ported from LumeGX-RDNA1 `53dc2b14` (GPL-3.0).
+fn insists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_POOL_INSIST",
+        "a refused heap of the alias pool retried instead of individual targets",
+    )
+}
+
+/// `LARP_ALIAS_OWN` (default ON): keep the scene's copy for water and glass apart in the alias pool.
+fn copy_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_ALIAS_OWN",
+        "the scene's copy for water and glass shares no memory in the alias pool",
+    )
+}
+
+fn read_next_frame(descs: &[D3D12_RESOURCE_DESC]) -> Vec<bool> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    let texels = |d: &D3D12_RESOURCE_DESC| d.Width * u64::from(d.Height);
+    let chain = |d: &D3D12_RESOURCE_DESC| {
+        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.Format == DXGI_FORMAT_R11G11B10_FLOAT
+            && d.DepthOrArraySize == 1
+            && d.MipLevels > 1
+            && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0
+            && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).0 == 0
+    };
+    let largest = descs.iter().filter(|d| chain(d)).map(texels).max();
+    descs.iter().map(|d| chain(d) && Some(texels(d)) == largest).collect()
+}
+
+/// Best-Order-RT-Packer ported from LumeGX-RDNA1 `53dc2b14bc8c7dc380d091b5fca76834e9c8e542`
+/// (Author: SonicRaT <rat@sonicrat.org>, GPL-3.0).
+mod packing {
+    pub(super) fn place(
+        spans: &mut Vec<(u64, u64, usize)>,
+        shares: &[bool],
+        member: usize,
+        size: u64,
+        alignment: u64,
+    ) -> Option<u64> {
+        let mut at = 0u64;
+        for &(from, to, j) in spans.iter() {
+            if from >= at.checked_add(size)? {
+                break;
+            }
+            if to > at && !shares[j] {
+                at = to.checked_next_multiple_of(alignment)?;
+            }
+        }
+        let end = at.checked_add(size)?;
+        let pos = spans.partition_point(|&(from, _, _)| from < at);
+        spans.insert(pos, (at, end, member));
+        Some(at)
+    }
+
+    pub(super) fn keep_apart(shares: &mut [Vec<bool>], alone: &[bool]) {
+        for (i, with) in shares.iter_mut().enumerate() {
+            for (j, shared) in with.iter_mut().enumerate() {
+                *shared &= !alone[i] && !alone[j];
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Item {
+        pub(super) size: u64,
+        pub(super) alignment: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct Packed {
+        pub(super) offsets: Vec<u64>,
+        pub(super) top: u64,
+        pub(super) largest_first: u64,
+    }
+
+    const TRIES: u32 = 400;
+
+    struct Pass {
+        order: Vec<usize>,
+        turn: Vec<usize>,
+        spans: Vec<(u64, u64, usize)>,
+        top: u64,
+        last: usize,
+    }
+
+    fn pass(
+        items: &[Item],
+        shares: &[Vec<bool>],
+        order: Vec<usize>,
+        from: Option<(&Pass, usize)>,
+        most: u64,
+    ) -> Option<Pass> {
+        let mut spans = Vec::with_capacity(order.len());
+        let kept = from.map_or(0, |(before, kept)| {
+            spans.extend(before.spans.iter().copied().filter(|span| before.turn[span.2] < kept));
+            kept
+        });
+        for &i in &order[kept..] {
+            let at = place(&mut spans, &shares[i], i, items[i].size, items[i].alignment)?;
+            if at + items[i].size > most {
+                return None;
+            }
+        }
+        let mut turn = vec![0; items.len()];
+        for (n, &i) in order.iter().enumerate() {
+            turn[i] = n;
+        }
+        let top = spans.iter().map(|span| span.1).max().unwrap_or(0);
+        let last = spans
+            .iter()
+            .filter(|span| span.1 == top)
+            .map(|span| span.2)
+            .min_by_key(|&i| turn[i])
+            .unwrap_or(0);
+        Some(Pass { order, turn, spans, top, last })
+    }
+
+    pub(super) fn pack(items: &[Item], shares: &[Vec<bool>]) -> Option<Packed> {
+        if items.is_empty() {
+            return Some(Packed { offsets: Vec::new(), top: 0, largest_first: 0 });
+        }
+        let apart: Vec<u128> = (0..items.len())
+            .map(|i| {
+                (0..items.len())
+                    .filter(|&j| j != i && !shares[i][j])
+                    .map(|j| u128::from(items[j].size))
+                    .sum()
+            })
+            .collect();
+        let by = |key: &dyn Fn(usize) -> u128| {
+            let mut order: Vec<usize> = (0..items.len()).collect();
+            order.sort_by_key(|&i| (std::cmp::Reverse(key(i)), i));
+            order
+        };
+        let size = |i: usize| u128::from(items[i].size);
+        let mut now = pass(items, shares, by(&size), None, u64::MAX)?;
+        let largest_first = now.top;
+        for order in [by(&|i| apart[i]), by(&|i| size(i).saturating_mul(apart[i]))] {
+            if let Some(other) = pass(items, shares, order, None, now.top).filter(|other| other.top < now.top) {
+                now = other;
+            }
+        }
+        let offsets = |pass: &Pass| {
+            let mut offsets = vec![0; items.len()];
+            for &(at, _, i) in &pass.spans {
+                offsets[i] = at;
+            }
+            offsets
+        };
+        let mut best = (now.top, offsets(&now));
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 3..TRIES {
+            let turn = now.turn[now.last];
+            if turn == 0 {
+                break;
+            }
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let to = ((random >> 16) % turn as u64) as usize;
+            let mut order = now.order.clone();
+            order[to..=turn].rotate_right(1);
+            if let Some(next) = pass(items, shares, order, Some((&now, to)), now.top + (now.top >> 9)) {
+                now = next;
+                if now.top < best.0 {
+                    best = (now.top, offsets(&now));
+                }
+            }
+        }
+        Some(Packed { top: best.0, offsets: best.1, largest_first })
+    }
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,

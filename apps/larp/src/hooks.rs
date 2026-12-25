@@ -545,6 +545,18 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// of pages, so the table moves to memory of ours near the image and the
 /// four instructions that address it are aimed there; without that the
 /// pool keeps the console's size. Call before the title runs.
+/// Whether the title makes its heap of arena 4, which nothing is known to use: only
+/// with `LARP_SPARE_HEAP=1` (or `on`). Ported from LumeGX-RDNA1 `53dc2b14` (GPL-3.0).
+fn spare_heap(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+}
+
+/// Whether the process was started with `+disableSharedPools`: as a Series S it then moves 115 MB
+/// of arena 4's size to another arena, which a size of 0 does not have.
+fn takes_from_spare_heap() -> bool {
+    std::env::args().any(|arg| arg.trim().trim_start_matches(['+', '-']).eq_ignore_ascii_case("disableSharedPools"))
+}
+
 pub fn capacities(blake3_hex: &str, base: usize) {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
@@ -602,6 +614,18 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows of the title's sizes",
         c.wc_heap.len()
     );
+    let left_out = !spare_heap(std::env::var("LARP_SPARE_HEAP").ok().as_deref());
+    if left_out && takes_from_spare_heap() {
+        tracing::warn!("hook: the title's spare heap is made: with +disableSharedPools the title takes memory from it (LARP_SPARE_HEAP)");
+    } else if left_out {
+        for (rva, size) in c.spare_heap {
+            // SAFETY: as above.
+            match unsafe { larp_loader::patch(base + rva, &size.to_le_bytes(), &0u64.to_le_bytes()) } {
+                Ok(()) => tracing::info!("hook: the title's spare heap of {} MB is not made (LARP_SPARE_HEAP=1 makes it)", size >> 20),
+                Err(e) => tracing::warn!("hook: the title's spare heap's size at title+{rva:#x} not patched: {e}"),
+            }
+        }
+    }
 
     let table = match larp_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
         Ok(table) => table,
