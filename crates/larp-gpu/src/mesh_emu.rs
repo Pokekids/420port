@@ -740,8 +740,8 @@ pub(crate) fn flush_batch(
 
     // Phase 0 + 1: Transition `indirect` (and `slot_map` / `compact` when enabled) to UAV so Phase 1
     // overlaps with the previous batch's graphics draws draining from `output`.
-    let mut pre_cs_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 4] =
-        [None; RING * 4];
+    let mut pre_cs_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 4 + 2] =
+        [None; RING * 4 + 2];
     let mut n_pre_cs = 0usize;
     crate::cardzones::own(list, "mesh emulation prepare");
 
@@ -808,7 +808,7 @@ pub(crate) fn flush_batch(
 
         for item in items {
             let slot = bufs.slot(item.slot_index);
-            if n_pre_cs < RING * 3 {
+            if n_pre_cs < pre_cs_buf.len() {
                 pre_cs_buf[n_pre_cs] = Some((
                     &slot.indirect,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -901,7 +901,7 @@ pub(crate) fn flush_batch(
                     }
                 }
                 if prep_group_enabled() {
-                    prep_order[..n_prep_items].sort_by_key(|&i| items[i].args_base);
+                    prep_order[..n_prep_items].sort_unstable_by_key(|&i| items[i].args_base);
                 }
                 let mut cur_base = 0u64;
                 let mut count = 0usize;
@@ -1005,7 +1005,7 @@ pub(crate) fn flush_batch(
                 continue;
             }
             let slot = bufs.slot(item.slot_index);
-            if n_pre_cs < RING * 4 {
+            if n_pre_cs < pre_cs_buf.len() {
                 pre_cs_buf[n_pre_cs] = Some((
                     &slot.indirect,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1013,7 +1013,7 @@ pub(crate) fn flush_batch(
                 ));
                 n_pre_cs += 1;
             }
-            if item.multi.is_some() && n_pre_cs < RING * 4 {
+            if item.multi.is_some() && n_pre_cs < pre_cs_buf.len() {
                 pre_cs_buf[n_pre_cs] = Some((
                     &slot.slot_map,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1030,7 +1030,7 @@ pub(crate) fn flush_batch(
         let slot = bufs.slot(item.slot_index);
         if !item.indices_only() {
             let out_before = list.mesh_emu_take_output(item.slot_index);
-            if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < RING * 4 {
+            if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < pre_cs_buf.len() {
                 pre_cs_buf[n_pre_cs] = Some((
                     &slot.output,
                     out_before,
@@ -1041,7 +1041,7 @@ pub(crate) fn flush_batch(
         }
         if item.fast.is_some() {
             let ib_before = list.mesh_emu_take_compact(item.slot_index, true);
-            if ib_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < RING * 4 {
+            if ib_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < pre_cs_buf.len() {
                 pre_cs_buf[n_pre_cs] = Some((&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 n_pre_cs += 1;
             }
@@ -1655,6 +1655,9 @@ fn precise_barriers(list: &crate::host::HostList, items: &[SlotTransition], wait
     let mut groups: [std::mem::MaybeUninit<D3D12_BARRIER_GROUP>; 2] = [const { std::mem::MaybeUninit::uninit() }; 2];
     let mut count = 0usize;
     if let Some(g) = global.as_ref() {
+        if !global_barrier_valid(g) {
+            return false;
+        }
         groups[count].write(D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: 1,
@@ -1681,6 +1684,28 @@ fn precise_barriers(list: &crate::host::HostList, items: &[SlotTransition], wait
         }
     }
     true
+}
+
+/// Validates a `D3D12_GLOBAL_BARRIER` against D3D12 Enhanced Barrier rules
+/// (analogous to `barriers.rs::Global::global_takes()`): `NO_ACCESS` is never
+/// valid on a global barrier, `COMMON` before requires `COMMON` after, and
+/// texture-relevant access bits before+after must be compatible with a single
+/// layout so `ID3D12GraphicsCommandList::Close()` never rejects it with `E_FAIL`.
+fn global_barrier_valid(g: &D3D12_GLOBAL_BARRIER) -> bool {
+    let before = g.AccessBefore;
+    let after = g.AccessAfter;
+    if before == D3D12_BARRIER_ACCESS_NO_ACCESS || after == D3D12_BARRIER_ACCESS_NO_ACCESS {
+        return false;
+    }
+    if before == D3D12_BARRIER_ACCESS_COMMON || after == D3D12_BARRIER_ACCESS_COMMON {
+        return after == D3D12_BARRIER_ACCESS_COMMON;
+    }
+    let common_layout = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0;
+    let combined = before.0 | after.0;
+    (combined & !common_layout) == 0
 }
 
 /// Stack-backed batch transition helper used by `flush_batch` (zero heap allocs).
