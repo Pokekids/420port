@@ -36,6 +36,12 @@ pub(crate) fn fast_heap_tables() -> bool {
 }
 
 #[inline]
+pub(crate) fn table_one_pass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_TABLE_ONE_PASS", "single-pass descriptor table build & inline owed resolution")
+}
+
+#[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")

@@ -7886,13 +7886,17 @@ impl State {
                 && count == built.count
                 && names_the_same(&built.entries, &built.before, built.records.len())
                 && sized_for(count, built.words.len(), built.at.len());
+            let one_pass = crate::perf_flags::table_one_pass();
+            let keep_records = !one_pass || layout != 0;
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
                 built.records.clear();
-                built.records.resize(built.entries.len(), None);
+                if keep_records {
+                    built.records.resize(built.entries.len(), None);
+                }
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
@@ -7903,7 +7907,11 @@ impl State {
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
             built.found.clear();
-            if from_before {
+            if one_pass {
+                built.owing.clear();
+                built.owing.resize(built.words.len().div_ceil(64), 0);
+                built.owed = 0;
+            } else if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
             for i in 0..built.entries.len() {
@@ -7911,7 +7919,8 @@ impl State {
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                let record = (keep_records && title(k).is_some())
+                    .then(|| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -7929,11 +7938,23 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
+                        let mut new_e = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
+                        if one_pass && (new_e & OWED != 0) && reads.has(k) {
+                            if let Some(lasts) =
+                                self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(new_e))
+                            {
+                                new_e = new_e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                            }
+                        }
+                        built.entries[i] = new_e;
+                        if one_pass && (new_e & OWED != 0) {
+                            built.owing[k as usize / 64] |= 1 << (k % 64);
+                            built.owed += 1;
+                        }
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -7946,7 +7967,7 @@ impl State {
                     Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
                     _ => None,
                 };
-                if from_before {
+                if !one_pass && from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
                 let rec = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
@@ -7962,10 +7983,19 @@ impl State {
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
-                built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
+                if keep_records {
+                    built.records[i] = record;
+                }
+                let new_e = walked(e, &entry);
+                built.entries[i] = new_e;
+                if one_pass && (new_e & OWED != 0) {
+                    built.owing[k as usize / 64] |= 1 << (k % 64);
+                    built.owed += 1;
+                }
             }
-            built.owe();
+            if !one_pass {
+                built.owe();
+            }
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -7981,6 +8011,9 @@ impl State {
             tablefill::add(N::Carries, 1);
             tablefill::add(N::Carried, carried);
             tablefill::add(N::CarriesInPlace, u64::from(!changed));
+            if one_pass {
+                return Some(());
+            }
             // (The work owed by the carried entries this stage reads: below,
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
@@ -7990,6 +8023,12 @@ impl State {
             // (a staged view's slot moved) is written with the rest anew, as
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
+            let one_pass = crate::perf_flags::table_one_pass();
+            if one_pass {
+                built.owing.clear();
+                built.owing.resize(built.words.len().div_ceil(64), 0);
+                built.owed = 0;
+            }
             let mut changed = false;
             let mut next_bytes = 0usize;
             for e in &mut built.entries {
@@ -8013,9 +8052,16 @@ impl State {
                 };
                 changed |= entry.word != *word;
                 *word = entry.word;
-                *e = walked(*e, &entry);
+                let new_e = walked(*e, &entry);
+                *e = new_e;
+                if one_pass && (new_e & OWED != 0) {
+                    built.owing[k as usize / 64] |= 1 << (k % 64);
+                    built.owed += 1;
+                }
             }
-            built.owe();
+            if !one_pass {
+                built.owe();
+            }
             if changed {
                 let Some(place) = self.put(list, heap_key, host, &built.words) else {
                     built.made = false;
@@ -8037,14 +8083,30 @@ impl State {
             if opened {
                 tablefill::add(N::Opened, 1);
             }
-            for e in &mut built.entries {
-                match Lasts::of(*e) {
-                    Lasts::Counts if emptied => *e |= OWED,
-                    Lasts::Opening if opened => *e |= OWED,
-                    _ => {}
+            if crate::perf_flags::table_one_pass() {
+                for e in &mut built.entries {
+                    let newly_owed = match Lasts::of(*e) {
+                        Lasts::Counts => emptied,
+                        Lasts::Opening => opened,
+                        _ => false,
+                    };
+                    if newly_owed && (*e & OWED == 0) {
+                        *e |= OWED;
+                        let k = (*e & tablefill::INDEX) as usize;
+                        built.owing[k / 64] |= 1 << (k % 64);
+                        built.owed += 1;
+                    }
                 }
+            } else {
+                for e in &mut built.entries {
+                    match Lasts::of(*e) {
+                        Lasts::Counts if emptied => *e |= OWED,
+                        Lasts::Opening if opened => *e |= OWED,
+                        _ => {}
+                    }
+                }
+                built.owe();
             }
-            built.owe();
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
