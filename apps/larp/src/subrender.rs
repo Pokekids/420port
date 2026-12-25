@@ -696,6 +696,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
+    crate::phaseorder::install(s.phase_queue, base, threads);
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps

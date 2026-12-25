@@ -574,6 +574,16 @@ pub(crate) struct Read {
     pub(crate) kept: Vec<Global>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
+    /// The stages the dropped entries with SyncAfter NONE wait for, and those
+    /// with SyncBefore NONE let go on ([`Read::hand_over`]).
+    ended: u32,
+    begun: u32,
+    /// Whether one of those ended a buffer the card wrote.
+    ended_written: bool,
+    /// The texture entries [`Read::hand_over`] gave a wait: SyncBefore was NONE.
+    handed: Vec<usize>,
+    /// The call is recorded as two ([`Read::hand_over`]).
+    parted: bool,
     /// Whether a kept entry orders execute-indirect after it
     /// ([`Global::orders_indirect`]).
     pub(crate) orders_indirect: bool,
@@ -630,6 +640,11 @@ pub(crate) struct Read {
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
     read.dropped = [0; 2];
+    read.ended = 0;
+    read.begun = 0;
+    read.ended_written = false;
+    read.handed.clear();
+    read.parted = false;
     read.orders_indirect = false;
     read.widened = 0;
     read.any_access = 0;
@@ -755,6 +770,72 @@ impl Read {
         }
     }
 
+    /// A call that ends the use of some of the alias pool's memory and begins
+    /// the use of some more: what begins waits for what ended.
+    ///
+    /// The title says it in one call: the entry that ends a resource has the
+    /// stages to wait for and SyncAfter NONE, the one that begins another in its
+    /// memory SyncBefore NONE. A buffer's entries name no resource on the host
+    /// and are dropped with a NONE ([`Read::take`]), the wait with them: a
+    /// texture that begins where a buffer ends then had no wait at all, and
+    /// D3D12 orders two textures' entries only where their stages meet. As its
+    /// specification has an aliasing barrier (`D3D12EnhancedBarriers.md`,
+    /// "Resource Aliasing"), the beginning entry gets the ended ones' stages
+    /// before it, and the buffers' wait is kept as a global barrier. The
+    /// textures' ending entries stay as they are: `crate::scopes` reads them.
+    ///
+    /// With `part` (`LARP_POOL_HANDOVER=2`) the call is recorded as two where
+    /// something the card wrote ends and a texture begins. "Barriers on different
+    /// subresources have no guaranteed order", and a discard must not stand with a
+    /// barrier that flushes writes to the same memory (same section): the late
+    /// writes could land on the compression data the discard has just set up. The
+    /// first call has all but the textures that begin, with a wait and flush of
+    /// what ended ahead of everything; the second the textures that begin, which
+    /// wait for the same stages and so for the first ("Barrier Ordering").
+    fn hand_over(&mut self, part: bool) {
+        let one = |sync: u32| if sync & SYNC_ALL != 0 { SYNC_ALL } else { sync };
+        let begins = |t: &Texture| t.sync[0] == SYNC_NONE && t.sync[1] != SYNC_NONE && t.layout[0] == LAYOUT_UNDEFINED;
+        let ends = |t: &Texture| t.sync[1] == SYNC_NONE && t.layout[1] == LAYOUT_UNDEFINED;
+        let after = one(self.textures.iter().filter(|t| begins(t)).fold(self.begun, |all, t| all | t.sync[1]));
+        let before = one(self.textures.iter().filter(|t| ends(t)).fold(self.ended, |all, t| all | t.sync[0]));
+        if after == SYNC_NONE || before == SYNC_NONE {
+            return;
+        }
+        let written = self.ended_written || self.textures.iter().any(|t| ends(t) && writes(t.access[0]));
+        for (i, t) in self.textures.iter_mut().enumerate().filter(|(_, t)| begins(t)) {
+            t.sync[0] = before;
+            self.handed.push(i);
+        }
+        if part && written && !self.handed.is_empty() {
+            self.parted = true;
+            self.keep(Global { sync: [before, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] });
+            return;
+        }
+        // (Textures alone wait by their own entries.)
+        if self.ended != 0 || self.begun != 0 {
+            self.keep(Global { sync: [before, after], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        }
+    }
+
+    /// Whether texture entry `i` of a parted call goes in the second one: it
+    /// begins, or follows the beginning of its own texture.
+    fn in_second(&self, i: usize) -> bool {
+        self.handed.iter().any(|&h| h == i || h < i && self.textures[h].resource == self.textures[i].resource)
+    }
+
+    /// Records the call into `list7` with its texture entries as `textures` (its
+    /// own, or as [`zero_textures`] changed them, in the same places).
+    fn record(&self, list7: &ID3D12GraphicsCommandList7, textures: &[Texture]) {
+        if !self.parted {
+            return record(list7, &self.kept, textures);
+        }
+        let part = |second: bool| -> Vec<Texture> {
+            textures.iter().enumerate().filter(|&(i, _)| self.in_second(i) == second).map(|(_, t)| *t).collect()
+        };
+        record(list7, &self.kept, &part(false));
+        record(list7, &[], &part(true));
+    }
+
     /// The kept entries whose access pair D3D12 refuses in a global barrier
     /// ([`Global::global_takes`]: the title states them of one buffer)
     /// keep their syncs, which order, and name any access before and
@@ -846,8 +927,11 @@ impl Read {
             self.keep(FULL);
         } else if g.sync[0] == SYNC_NONE {
             self.dropped[0] += 1;
+            self.begun |= g.sync[1];
         } else if g.sync[1] == SYNC_NONE {
             self.dropped[1] += 1;
+            self.ended |= g.sync[0];
+            self.ended_written |= writes(g.access[0]);
         } else {
             // D3D12 forbids combining D3D12_BARRIER_SYNC_ALL with any other sync bit.
             for s in &mut g.sync {
@@ -1899,7 +1983,7 @@ fn zero_textures(list: &HostList, read: &Read) {
             }
         }
     }
-    record(&list.list7, &read.kept, &first);
+    read.record(&list.list7, &first);
     let gpu_uav_heap = if has_uav_clear {
         clear_uav_gpu_heap().inspect(|gpu| {
             list.keep(&gpu.heap);
@@ -2186,7 +2270,7 @@ fn record_focus_masks(list: &HostList, read: &Read, indices: &[usize], zero: &ID
         first[i].access[1] = ACCESS_COPY_DEST;
         first[i].sync[1] = SYNC_COPY;
     }
-    record(&list.list7, &read.kept, &first);
+    read.record(&list.list7, &first);
     let mut after = Vec::with_capacity(indices.len());
     for &i in indices {
         let t = read.textures[i];
@@ -2231,6 +2315,33 @@ fn record_focus_masks(list: &HostList, read: &Read, indices: &[usize], zero: &ID
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated`). Whether an entry orders
+/// `LARP_POOL_HANDOVER`: [`Read::hand_over`], in two calls where something written ends
+/// (true) unless set: `1` in one call (false), `0` not at all (`None`).
+/// Ported from LumeGX-RDNA1 commit `e6afa080` (SonicRaT <rat@sonicrat.org>, GPL-3.0).
+fn hand_over_waits() -> Option<bool> {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_POOL_HANDOVER").as_deref().map(str::trim) {
+            Ok("0" | "off") => None,
+            Ok("1") => Some(false),
+            _ => Some(true),
+        };
+        tracing::info!(
+            on = mode.is_some(),
+            two_calls = mode == Some(true),
+            "perf: alias pool: what begins in memory another resource left waits for it (LARP_POOL_HANDOVER)"
+        );
+        mode
+    })
+}
+
+/// Whether `access` may write (COMMON: any access).
+fn writes(access: u32) -> bool {
+    // Target, unordered, depth, stream output, copy and resolve destination, acceleration structure.
+    const WRITES: u32 = 0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x8000;
+    access == ACCESS_COMMON || access != ACCESS_NO_ACCESS && access & WRITES != 0
+}
+
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
     thread_local! {
@@ -2242,6 +2353,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.direct = list_type == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         read.compute = list_type == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
         self::read(count, groups, read);
+        if let Some(part) = hand_over_waits() {
+            read.hand_over(part);
+        }
         read.widen();
         read.host_access();
         read.coalesce_globals();
@@ -2251,7 +2365,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 "nothing recorded".to_owned()
             } else {
                 format!(
-                    "one Barrier call of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
+                    "{} of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
+                    if read.parted { "two Barrier calls" } else { "one Barrier call" },
                     read.kept.len(),
                     read.textures.len(),
                     read.twins.iter().filter(|t| t.0).count(),
@@ -2285,7 +2400,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if let Some(zero) = zero.as_ref() {
                 record_focus_masks(list, read, &zero_indices, zero.as_ref());
             } else if read.zeroed.is_empty() {
-                record(&list.list7, &read.kept, &read.textures);
+                read.record(&list.list7, &read.textures);
             } else {
                 zero_textures(list, read);
             }
