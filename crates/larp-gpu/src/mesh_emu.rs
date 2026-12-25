@@ -1070,6 +1070,7 @@ pub(crate) fn flush_batch(
     });
     let mut cur_cs_root = 0usize;
     let mut cur_cs_pso = 0usize;
+    let mut cur_cs_uav: Option<(u32, u64)> = None;
     let mut cur_cs_base: Option<(u32, u32)> = None;
     let mut cur_cs_map: Option<(u32, u64)> = None;
     let mut prev_cs: Option<&PendingMeshDraw> = None;
@@ -1083,6 +1084,7 @@ pub(crate) fn flush_batch(
             if cur_cs_root != root_raw {
                 l.SetComputeRootSignature(&*item.cs_root);
                 cur_cs_root = root_raw;
+                cur_cs_uav = None;
                 cur_cs_base = None;
                 cur_cs_map = None;
             }
@@ -1111,7 +1113,10 @@ pub(crate) fn flush_batch(
             }
             prev_cs = Some(item);
             let out_uav_va = if item.indices_only() { bufs.dummy_uav_va } else { slot.output_va };
-            l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
+            if cur_cs_uav != Some((item.cs_uav_param, out_uav_va)) {
+                l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
+                cur_cs_uav = Some((item.cs_uav_param, out_uav_va));
+            }
             if let Some(fast) = item.fast {
                 l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
             }
@@ -1266,6 +1271,7 @@ pub(crate) fn flush_batch(
     crate::cardzones::own(list, "mesh emulation raster");
     let mut cur_gfx_root = 0usize;
     let mut cur_gfx_pso = 0usize;
+    let mut cur_gfx_srv: Option<(u32, u64)> = None;
     let mut cur_gfx_base: Option<(u32, u32)> = None;
     let mut cur_gfx_map: Option<(u32, u64)> = None;
     let mut prev_gfx: Option<&PendingMeshDraw> = None;
@@ -1285,6 +1291,7 @@ pub(crate) fn flush_batch(
             if cur_gfx_root != root_raw {
                 l.SetGraphicsRootSignature(&*item.gfx_root);
                 cur_gfx_root = root_raw;
+                cur_gfx_srv = None;
                 cur_gfx_base = None;
                 cur_gfx_map = None;
             }
@@ -1318,7 +1325,10 @@ pub(crate) fn flush_batch(
             }
             prev_gfx = Some(item);
             let out_srv_va = if item.indices_only() { bufs.dummy_srv_va } else { slot.output_va };
-            l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, out_srv_va);
+            if cur_gfx_srv != Some((item.gfx_srv_param, out_srv_va)) {
+                l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, out_srv_va);
+                cur_gfx_srv = Some((item.gfx_srv_param, out_srv_va));
+            }
             if let Some(fast) = item.fast {
                 let (gfx_base, gfx_map) = if item.multi.is_some() {
                     (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
