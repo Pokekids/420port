@@ -577,9 +577,24 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Per-list span cache for consecutive `ExecuteIndirect` arguments ([0])
+    /// and count ([1]) buffers so thousands of `base + 12 * i` indirect draws
+    /// neither evict `memo` nor repeat `list.keep` / `list.hold_copy` locks.
+    indirect_cache: [Option<IndirectCached>; 2],
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+}
+
+struct IndirectCached {
+    refresh_key: (u64, u64),
+    opened: u64,
+    seq: u64,
+    frame: u64,
+    from: u64,
+    until: u64,
+    end: u64,
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -909,6 +924,7 @@ impl State {
     pub(crate) fn tables_done(&mut self) {
         self.mark_used();
         self.memo.clear();
+        self.indirect_cache = [None, None];
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -2824,6 +2840,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            indirect_cache,
             recycled_clean,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
@@ -2898,6 +2915,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *indirect_cache = [None, None];
         *recycled_clean = false;
     }
 
@@ -7015,6 +7033,82 @@ impl State {
         true
     }
 
+    /// Resolves an indirect argument (`slot == 0`) or count (`slot == 1`)
+    /// buffer on `list` using [`State::indirect_cache`]. Returns `(shadow, cached_held)`
+    /// where `cached_held == true` guarantees `shadow.only_held()`, `list.keep(&shadow.buffer)`
+    /// and `shadow.refresh(list, ...)` have already run for `list.refresh_key()`.
+    fn resolve_indirect(
+        &mut self,
+        list: &HostList,
+        slot: usize,
+        address: u64,
+        len: u64,
+    ) -> Option<(std::sync::Arc<crate::shadow::Shadow>, bool)> {
+        let end = address.checked_add(len.max(1))?;
+        let rkey = list.refresh_key();
+        let opened = crate::shadow::buffers_opened();
+        let seq = crate::descriptor::stage::seq();
+        let frame = crate::frame::current();
+        if !crate::pieces::holds(address, len)
+            && let Some(c) = &self.indirect_cache[slot]
+            && c.refresh_key == rkey
+            && c.opened == opened
+            && c.seq == seq
+            && c.frame == frame
+            && c.from <= address
+            && address < c.until
+            && end <= c.end
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::descriptor::host::drawstat;
+                drawstat::add(drawstat::RESOLVED_MEMO, 1);
+                let fresh = crate::shadow::find(address, len);
+                resolved_check::compare(
+                    Asker::Indirect.words(),
+                    "the indirect span cache",
+                    address,
+                    len,
+                    seq,
+                    None,
+                    Some((&c.shadow, address, len)),
+                    fresh.as_ref().map(|f| (f, address, len)),
+                );
+            }
+            c.shadow.used_again();
+            return Some((c.shadow.clone(), true));
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::descriptor::host::drawstat::add(
+            crate::descriptor::host::drawstat::FINDS + Asker::Indirect as usize,
+            1,
+        );
+        let (shadow, span) = crate::shadow::find_indirect_span(address, len)?;
+        #[cfg(feature = "diagnostics")]
+        let can_skip_refresh = !shadow.is_fed();
+        #[cfg(not(feature = "diagnostics"))]
+        let can_skip_refresh = true;
+        if let Some((span_opened, from, until, holder_end)) = span
+            && can_skip_refresh
+            && from < until
+        {
+            shadow.refresh(list, address, len, Ask::sized(Who::Indirect, len));
+            list.keep(&shadow.buffer);
+            self.indirect_cache[slot] = Some(IndirectCached {
+                refresh_key: rkey,
+                opened: span_opened,
+                seq,
+                frame,
+                from,
+                until,
+                end: holder_end,
+                shadow: shadow.clone(),
+            });
+            return Some((shadow, true));
+        }
+        Some((shadow, false))
+    }
+
     /// Runs an indirect `DispatchMesh` through `PREP_FAST`/`PREP` CS ->
     /// indirect compute dispatch -> indirect `DrawInstanced`, using 3-phase
     /// 32-draw batching for `single_fast` read-only draws.
@@ -7026,8 +7120,9 @@ impl State {
         stride: u32,
         max: u32,
         args: &std::sync::Arc<crate::shadow::Shadow>,
+        args_cached: bool,
         arguments: u64,
-        counter: Option<(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+        counter: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, bool)>,
     ) -> bool {
         let Some(emu) = p.mesh_emu.as_ref() else {
             return false;
@@ -7040,7 +7135,7 @@ impl State {
         }
         if stride < 4 || stride % 4 != 0 || arguments % 4 != 0
             || args.offset_in(arguments).is_none()
-            || counter.as_ref().is_some_and(|(c, address)| {
+            || counter.as_ref().is_some_and(|(c, address, _)| {
                 address % 4 != 0 || c.offset_in(*address).is_none() || c.left(*address) < 4
             })
         {
@@ -7070,13 +7165,21 @@ impl State {
             return true;
         }
         let len = u64::from(stride) * u64::from(safe_max - 1) + 4;
-        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-        list.keep(&args.buffer);
+        if args_cached {
+            args.used_by(list, arguments, len, Ask::sized(Who::Indirect, len));
+        } else {
+            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+            list.keep(&args.buffer);
+        }
 
         let single_fast = safe_max == 1 && counter.is_none();
-        let (count_base, count_off, has_count) = if let Some((c, c_addr)) = &counter {
-            c.refresh(list, *c_addr, 4, Ask::sized(Who::Indirect, 4));
-            list.keep(&c.buffer);
+        let (count_base, count_off, has_count) = if let Some((c, c_addr, c_cached)) = &counter {
+            if *c_cached {
+                c.used_by(list, *c_addr, 4, Ask::sized(Who::Indirect, 4));
+            } else {
+                c.refresh(list, *c_addr, 4, Ask::sized(Who::Indirect, 4));
+                list.keep(&c.buffer);
+            }
             let c_gpu = c.gpu(*c_addr);
             let c_base = c_gpu & !15;
             (c_base, (c_gpu - c_base) as u32, 1u32)
@@ -9294,13 +9397,13 @@ impl State {
         } else {
             u64::from(stride) * u64::from(records)
         };
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+        let Some((args, args_cached)) = self.resolve_indirect(list, 0, arguments, len) else {
             why("arguments outside title buffers");
             return false;
         };
         let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
-                Some(s) => Some((s, at)),
+            Some(at) => match self.resolve_indirect(list, 1, at, 4) {
+                Some((s, s_cached)) => Some((s, at, s_cached)),
                 None => {
                     why("count outside title buffers");
                     return false;
@@ -9316,10 +9419,11 @@ impl State {
                     return true;
                 }
                 return self.execute_indirect_mesh_emulated(
-                    list, p, stride, max, &args, arguments, counter,
+                    list, p, stride, max, &args, args_cached, arguments, counter,
                 );
             }
         }
+        let counter = counter.map(|(s, at, s_cached)| (s, at, s_cached));
         list.flush_mesh_emu();
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
@@ -9345,9 +9449,17 @@ impl State {
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (bounded, at) = {
-            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-            if let Some((s, at)) = &counter {
-                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+            if args_cached {
+                args.used_by(list, arguments, len, Ask::sized(Who::Indirect, len));
+            } else {
+                args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+            }
+            if let Some((s, at, s_cached)) = &counter {
+                if *s_cached {
+                    s.used_by(list, *at, 4, Ask::sized(Who::Indirect, 4));
+                } else {
+                    s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+                }
             }
             // The title's own record is executed where it is, in its host
             // copy: an indirect execution as the title made it. By the
@@ -9451,7 +9563,7 @@ impl State {
             why("indirect arguments misaligned or exceed host buffer");
             return false;
         }
-        if let Some((s, count_at)) = &counter {
+        if let Some((s, count_at, _)) = &counter {
             let off = s.offset(*count_at);
             if off % 4 != 0 || s.left(*count_at) < 4 {
                 why("indirect count buffer misaligned or out of bounds");
@@ -9476,8 +9588,8 @@ impl State {
                     max,
                     &bounded,
                     at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    counter.as_ref().map(|(s, _, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at, _)| s.offset(*at)),
                 )
             }
         };

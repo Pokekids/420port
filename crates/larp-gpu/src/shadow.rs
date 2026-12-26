@@ -2042,6 +2042,11 @@ impl Shadow {
         self.owned
     }
 
+    #[inline]
+    pub(crate) fn is_fed(&self) -> bool {
+        self.fed
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -4309,6 +4314,43 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
+/// Current epoch of `BUFFERS` table mutations (`OPENED`).
+#[inline]
+pub(crate) fn buffers_opened() -> u64 {
+    OPENED.load(Ordering::Acquire)
+}
+
+/// Resolves `[address, address + len)` for indirect execution along with an
+/// optional non-overlapping span `(opened, from, until, holder_end)` when the
+/// copy is GPU-owned/only-held (`Shadow::only_held`), allowing `draw::State`
+/// to serve consecutive indirect draws from the same buffer without thrashing
+/// `Memo` or repeating `BUFFERS.read()`, `list.keep`, and `list.hold_copy`.
+#[track_caller]
+pub(crate) fn find_indirect_span(
+    address: u64,
+    len: u64,
+) -> Option<(Arc<Shadow>, Option<(u64, u64, u64, u64)>)> {
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        let end = fed.start + fed.len;
+        return Some((fed.clone(), Some((buffers_opened(), fed.start, end, end))));
+    }
+    let shadow = find(address, len)?;
+    if !shadow.only_held() || crate::pieces::holds(address, len) {
+        return Some((shadow, None));
+    }
+    let end = address.checked_add(len.max(1))?;
+    let map = buffers();
+    let opened = buffers_opened();
+    if let Some((key, from, until)) = holding_span(&map, address, end)
+        && let Some(entry) = map.get(&key)
+        && entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &shadow))
+        && entry.object.as_ref().is_none_or(|o| o.in_class())
+    {
+        return Some((shadow, Some((opened, from, until, entry.end))));
+    }
+    Some((shadow, None))
+}
+
 #[track_caller]
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
