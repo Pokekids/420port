@@ -592,7 +592,7 @@ fn root_delta_enabled() -> bool {
 }
 
 fn root_delta_enabled_for(value: Option<&str>) -> bool {
-    value == Some("1")
+    !value.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
 pub(crate) fn batch_limit() -> usize {
@@ -681,7 +681,11 @@ pub(crate) fn indirect_args_root(args_gpu: u64) -> (u64, u32) {
 /// up to 26 draws per dispatch); by default each reads from its 16-byte record in title order.
 pub(crate) fn prep_group_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MESH_PREP_GROUP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_MESH_PREP_GROUP")
+            .ok()
+            .is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off"))
+    })
 }
 
 pub(crate) fn indirect_fast_cap(baseline: u32, fast: u32) -> Option<u32> {
@@ -900,18 +904,25 @@ pub(crate) fn flush_batch(
                         n_prep_items += 1;
                     }
                 }
-                if prep_group_enabled() {
-                    prep_order[..n_prep_items].sort_unstable_by_key(|&i| items[i].args_base);
+                if prep_group_enabled() && n_prep_items > 1 {
+                    let first_base = items[prep_order[0]].args_base;
+                    if prep_order[1..n_prep_items].iter().any(|&i| items[i].args_base != first_base) {
+                        prep_order[..n_prep_items].sort_unstable_by_key(|&i| items[i].args_base);
+                    }
                 }
                 let mut cur_base = 0u64;
+                let mut bound_prep_base = 0u64;
                 let mut count = 0usize;
-                let flush_prep = |l: &ID3D12GraphicsCommandList, base: u64, n: usize, c: &mut [u32; 4 + MAX_BATCH * 2]| {
+                let mut flush_prep = |l: &ID3D12GraphicsCommandList, base: u64, n: usize, c: &mut [u32; 4 + MAX_BATCH * 2]| {
                     if n == 0 {
                         return;
                     }
                     c[0] = n as u32;
                     l.SetComputeRoot32BitConstants(0, (4 + n * 2) as u32, c.as_ptr().cast(), 0);
-                    l.SetComputeRootShaderResourceView(1, base);
+                    if bound_prep_base != base {
+                        l.SetComputeRootShaderResourceView(1, base);
+                        bound_prep_base = base;
+                    }
                     l.Dispatch(1, 1, 1);
                 };
                 for &idx in &prep_order[..n_prep_items] {

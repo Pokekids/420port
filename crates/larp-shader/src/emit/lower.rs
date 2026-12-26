@@ -1424,6 +1424,140 @@ fn need(block: usize) {
     });
 }
 
+/// Computes all SSA values in a mesh shader that are provably uniform across every thread
+/// of a single `MeshGroup` (`SV_GroupID.x`), used exclusively in `mesh_fast` vertex mode
+/// (`self.vs.is_some()`), where each vertex computes its own group-uniform values directly
+/// without any cross-lane hardware wave intrinsic.
+fn mesh_group_uniform(p: &Program, st: &Structured, inputs: &[(Value, Input)]) -> HashSet<Value> {
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let all = all_lane_blocks(st).unwrap_or_else(|| vec![false; p.blocks.len()]);
+    let rpo = crate::ir::reverse_postorder(&p.blocks);
+    let mut raw_group: HashSet<Value> =
+        inputs.iter().filter(|i| i.1 == Input::MeshGroup).map(|i| i.0).collect();
+    loop {
+        let more: Vec<Value> = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .filter(|f| {
+                !raw_group.contains(&f.value)
+                    && f.args.iter().any(|a| raw_group.contains(a))
+                    && f.args.iter().all(|a| raw_group.contains(a) || *a == f.value)
+            })
+            .map(|f| f.value)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        raw_group.extend(more);
+    }
+    let mut group = raw_group;
+    if group.is_empty() {
+        return group;
+    }
+    loop {
+        let before = group.len();
+        for &b in &rpo {
+            let block = &p.blocks[b];
+            let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
+            for phi in &block.phis {
+                if !group.contains(&phi.value)
+                    && matches!(phi.reg, Reg::V(_) | Reg::S(_))
+                    && (phi.args.len() == 1 || whole)
+                    && phi.args.iter().any(|a| group.contains(a))
+                    && phi.args.iter().all(|a| group.contains(a) || *a == phi.value)
+                {
+                    group.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                let name = inst.name();
+                if name == "v_readfirstlane_b32" {
+                    if let Fields::Valu(v) = &inst.fields
+                        && let Some(&Operand::Vector { reg, .. }) = v.src.first()
+                        && inst.read(Reg::V(reg)).is_some_and(|x| group.contains(&x))
+                    {
+                        for &(r, w) in &inst.writes {
+                            if r != Reg::Scc {
+                                group.insert(w);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let ops: Vec<Operand> = match &inst.fields {
+                    Fields::Valu(v)
+                        if v.dpp.is_none()
+                            && v.sdwa.is_none()
+                            && !name.starts_with("v_mbcnt")
+                            && !name.starts_with("v_cmpx")
+                            && !name.contains("lane") =>
+                    {
+                        v.src.clone()
+                    }
+                    Fields::Buffer { addr, rsrc, soffset, offen, idxen, lds, tfe, .. }
+                        if (name.starts_with("buffer_load_") || name.starts_with("tbuffer_load_"))
+                            && !lds
+                            && !tfe
+                            && matches!(soffset, Operand::Scalar { .. } | Operand::Const(_)) =>
+                    {
+                        let mut v = vec![*rsrc, *soffset];
+                        if *offen || *idxen {
+                            v.push(*addr);
+                        }
+                        v
+                    }
+                    Fields::Flat { addr, saddr, lds, .. }
+                        if name.starts_with("global_load_") && !lds =>
+                    {
+                        let mut v = Vec::new();
+                        if let Some(a) = addr {
+                            v.push(*a);
+                        }
+                        if let Some(sa) = saddr {
+                            v.push(*sa);
+                        }
+                        v
+                    }
+                    _ => continue,
+                };
+                let ok = ops.iter().all(|op| match *op {
+                    Operand::Vector { reg, dwords } => {
+                        let mut any = false;
+                        for &(r, x) in &inst.reads {
+                            if let Reg::V(vr) = r
+                                && vr >= reg
+                                && vr < reg + dwords
+                            {
+                                any = true;
+                                if !group.contains(&x) {
+                                    return false;
+                                }
+                            }
+                        }
+                        any
+                    }
+                    Operand::Scalar { code, dwords } if code != NULL => (0..dwords).all(|k| {
+                        inst.read(Reg::S(code + k)).is_none_or(|x| !is_mask(x) || group.contains(&x))
+                    }),
+                    _ => true,
+                });
+                if ok {
+                    for &(r, w) in &inst.writes {
+                        if matches!(r, Reg::V(_)) {
+                            group.insert(w);
+                        }
+                    }
+                }
+            }
+        }
+        if group.len() == before {
+            break;
+        }
+    }
+    group
+}
+
 /// Proves which `v_readfirstlane_b32` scalar outputs in a mesh shader are pure
 /// `SetMeshOutputCounts` (`GS_ALLOC_REQ`) vertex/primitive counts used exclusively by the
 /// allocation/export epilogue (never feeding any memory access, arithmetic, or vertex export
@@ -4269,21 +4403,7 @@ impl<'a> Lower<'a> {
                         half: false,
                     }];
                     s.vertex_lanes = true;
-                    let mut group: HashSet<Value> =
-                        x.io.inputs.iter().filter(|i| i.1 == Input::MeshGroup).map(|i| i.0).collect();
-                    loop {
-                        let more: Vec<Value> = p
-                            .blocks
-                            .iter()
-                            .flat_map(|b| &b.phis)
-                            .filter(|f| !group.contains(&f.value) && f.args.iter().any(|a| group.contains(a)) && f.args.iter().all(|a| group.contains(a) || *a == f.value))
-                            .map(|f| f.value)
-                            .collect();
-                        if more.is_empty() {
-                            break;
-                        }
-                        group.extend(more);
-                    }
+                    let group = mesh_group_uniform(p, x.st, &x.io.inputs);
                     let alloc_counts = mesh_alloc_counts(p, ms.max_vertices, ms.max_primitives);
                     vs = Some(VsState { plan, culled: None, slots: HashMap::new(), group, alloc_counts });
                 }
@@ -12502,7 +12622,17 @@ impl<'a> Lower<'a> {
         let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
             return Err("a DPP operand");
         };
-        let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
+        let src_val = inst.read(Reg::V(reg)).ok_or("a DPP operand")?;
+        let x = self.i32_of(src_val)?;
+        // In mesh_fast vertex mode, an in-quad permutation (`ctrl: 0..=0xFF`, full row/bank masks)
+        // of a group-uniform or wave-uniform value reads from a quad neighbor that holds the exact
+        // same value `x`, so no cross-lane quad intrinsic is needed.
+        if let Some(vs) = &self.vs
+            && matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, row_mask: 0xF, bank_mask: 0xF, .. })
+            && (vs.group.contains(&src_val) || self.uniform.all.contains(&src_val))
+        {
+            return Ok((x, None));
+        }
         // Quad permutations and DPP8 stay in groups the pixel layout shares.
         let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
         let mesh_quad = self.is_mesh() && quad;
