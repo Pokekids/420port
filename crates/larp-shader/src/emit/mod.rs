@@ -130,7 +130,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use f16native::{F16Native, f16_native, f16_native_live, f16_native_setting};
 pub use sampler::StaticSampler;
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, f16_hw_cvt_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna2, host_nvidia, host_uses_wave32, native_f16_enabled, ps_keep_waterfall_enabled, rdna_float_bits, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_ps_keep_waterfall_default};
-pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, mesh_position_guard_enabled, unpack_vertex_shader};
+pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, compact_mesh_streams_enabled, compact_output_mask, mesh_position_guard_enabled, unpack_vertex_shader};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE,
@@ -334,6 +334,10 @@ pub fn shader_opt() -> u32 {
         let fast = std::env::var("LARP_AMD_FAST_FP").ok();
         ShaderPasses::new(mask.as_deref(), fast.as_deref())
     });
+    #[cfg(test)]
+    if lower::test_radeon() {
+        return passes.radeon;
+    }
     if !lower::host_is_amd() {
         passes.other
     } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
@@ -382,6 +386,24 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
         all
     };
     parsed.map_or(default, |n| n & all)
+}
+
+/// Whether NaN/Inf-safe non-strict `FMad` contraction and exact IEEE/DXIL
+/// float simplifications run even when `FAST_FP` (`nnan`/`ninf`) is off on AMD
+/// (`LARP_SAFE_FMAD`, on by default; `0` / `off` disables).
+pub fn safe_fmad_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SAFE_FMAD")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -526,8 +548,29 @@ pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderE
     lower::with_mesh_index_only(|| translate(container))
 }
 
+/// Slow-path emulated mesh compute shader writing only the vertex and
+/// per-primitive outputs marked `true` in `keep_vertex` / `keep_prim`
+/// (computed by [`compact_output_mask`]).
+pub fn translate_mesh_emu_compact(
+    container: &[u8],
+    keep_vertex: Vec<bool>,
+    keep_prim: Vec<bool>,
+) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_compact_mask(keep_vertex, keep_prim, || translate(container))
+}
+
 pub fn translate_mesh_indices_indexed(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_mesh_vertex_indexed(|| lower::with_mesh_index_only(|| translate(container)))
+}
+
+/// Like [`translate_mesh_indices_indexed`], but compacts live non-degenerate
+/// triangles directly into `u1` (`D3D12_DRAW_INDEXED_ARGUMENTS` at bytes `0..20`,
+/// compacted `u32` indices at byte `32+`) via wave prefix + one atomic add per
+/// wave. Refused if any lane could execute more than one primitive export.
+pub fn translate_mesh_indices_compacted(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_fast_compact(|| {
+        lower::with_mesh_vertex_indexed(|| lower::with_mesh_index_only(|| translate(container)))
+    })
 }
 
 /// The mesh program of `container` as the `vs_6_6` of its emulated draw, in place of

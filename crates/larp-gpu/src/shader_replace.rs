@@ -296,7 +296,7 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 /// `LARP_LUMEGX_REPLACE` names it ([`lumegx_from`]): every one with the variable unset (since v16.7);
 /// with `0` the folder's files for these programs are left out as if absent, so every one of them runs
 /// as translated, as before they were added.
-const LUMEGX: [(&str, &str); 8] = [
+const LUMEGX: [(&str, &str); 9] = [
     // PS_CompositeNMB, the full-screen composite (tone curve, LUTs, bloom, vignette).
     ("6318f669e4f17d65", "pixel"),
     // The auto-exposure luminance histogram.
@@ -305,6 +305,8 @@ const LUMEGX: [(&str, &str); 8] = [
     ("48e74d16cbfa45e3", "pixel"),
     // TL_PS_PBR_MATERIAL_STANDARD, clustered deferred lighting with the sun.
     ("1cd9bc634417a981", "pixel"),
+    // TL_PS_PBR_MATERIAL_TERRAIN_GLINTS, clustered deferred lighting with sun and terrain glints.
+    ("60aa3af524b8e3d4", "pixel"),
     // TL_PS_NoDir_PBR_MATERIAL_SHEEN, cloth lighting without the sun.
     ("21e71a8255a23fba", "pixel"),
     // TL_PS_PBR_MATERIAL_SHEEN, cloth lighting with the sun.
@@ -1706,6 +1708,7 @@ mod env_tests {
         use super::{LUMEGX, lumegx_from};
         let hashes = |value: Option<&str>| -> Vec<&str> { lumegx_from(value).on.iter().map(|(h, _)| *h).collect() };
         // Unset: every one, and only unset counts as not set. Empty and the off words: none.
+        assert_eq!(LUMEGX.len(), 9);
         assert_eq!(lumegx_from(None).on, LUMEGX);
         assert!(!lumegx_from(None).set);
         for off in ["", " ", "0", "off", "OFF", "none", "\"0\""] {
