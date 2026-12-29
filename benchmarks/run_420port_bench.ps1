@@ -20,7 +20,7 @@ param(
     [hashtable]$Overrides = @{},
     [Parameter(ParameterSetName = 'Run')]
     [Parameter(ParameterSetName = 'Analyze')]
-    [int]$PlaySec = 1800,
+    [int]$PlaySec = 900,
     [Parameter(ParameterSetName = 'Run')]
     [ValidateSet('off','2x','3x','4x','6x')][string]$FrameGen = 'off',
     [Parameter(ParameterSetName = 'Run')]
@@ -159,7 +159,7 @@ function Write-420portBenchReport {
         [Parameter(Mandatory = $true)][string]$PhaseCsv,
         [Parameter(Mandatory = $true)][string]$TelemetryCsv,
         [Parameter(Mandatory = $true)][string]$LogPath,
-        [int]$WindowSec = 1800,
+        [int]$WindowSec = 900,
         [int]$StartLineHint = 0
     )
 
@@ -452,7 +452,7 @@ if (-not $entered) {
     exit 2
 }
 
-# Measure uninterrupted gameplay for $PlaySec (default 1800s = 30 min)
+# Measure uninterrupted gameplay for $PlaySec (default 900s = 15 min)
 $playStart = Get-Date
 while (((Get-Date) - $playStart).TotalSeconds -lt $PlaySec) {
     Start-Sleep -Seconds 10
