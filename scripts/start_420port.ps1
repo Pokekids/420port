@@ -19,7 +19,16 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $ProfilePath) { $ProfilePath = Join-Path $PSScriptRoot '..\profiles\rx5700-5600x\native-1080p-profile-b-rc3.env' }
+if (-not $ProfilePath) {
+    foreach ($Candidate in @(
+        '..\profiles\rx5700-5600x\native-1080p-profile-b-rc4.env',
+        '..\profiles\rx5700-5600x\native-1080p-profile-b-rc3.env',
+        '..\profiles\rx5700-5600x\native-1080p-profile-b-rc2.env'
+    )) {
+        $Full = Join-Path $PSScriptRoot $Candidate
+        if (Test-Path -LiteralPath $Full -PathType Leaf) { $ProfilePath = $Full; break }
+    }
+}
 $LauncherDir = (Resolve-Path -LiteralPath $LauncherDir).Path
 $GameExe = (Resolve-Path -LiteralPath $GameExe).Path
 $ProfilePath = (Resolve-Path -LiteralPath $ProfilePath).Path
