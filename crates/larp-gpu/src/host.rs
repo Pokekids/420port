@@ -3963,22 +3963,160 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with a pass for
-/// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
-const PLANE_VIEWS: u32 = 256;
+/// [`PLANE_STEPS`] with the stencil plane, from its twin (Larp-Navi `f8bc30b6`, GPL-3.0).
+pub(crate) const PLANE_STEPS_STENCIL: &str = r#"
+Texture2DArray<uint> twin : register(t0);
+Texture2DArray<uint> stencil : register(t1);
+struct Planes { float depth : SV_Depth; uint stencil : SV_StencilRef; };
+Planes plane(float4 p : SV_Position) {
+    int4 at = int4(int2(p.xy), 0, 0);
+    Planes o;
+    o.depth = float(twin.Load(at)) * asfloat(0x37800080);
+    o.stencil = stencil.Load(at);
+    return o;
+}
+"#;
+
+/// [`PLANE_FLOATS`] with the stencil plane, from its twin (Larp-Navi `f8bc30b6`, GPL-3.0).
+pub(crate) const PLANE_FLOATS_STENCIL: &str = r#"
+Texture2DArray<float> twin : register(t0);
+Texture2DArray<uint> stencil : register(t1);
+struct Planes { float depth : SV_Depth; uint stencil : SV_StencilRef; };
+Planes plane(float4 p : SV_Position) {
+    int4 at = int4(int2(p.xy), 0, 0);
+    Planes o;
+    o.depth = twin.Load(at);
+    o.stencil = stencil.Load(at);
+    return o;
+}
+"#;
+
+fn plane_source(steps: bool, stencil: bool) -> &'static str {
+    match (steps, stencil) {
+        (true, false) => PLANE_STEPS,
+        (false, false) => PLANE_FLOATS,
+        (true, true) => PLANE_STEPS_STENCIL,
+        (false, true) => PLANE_FLOATS_STENCIL,
+    }
+}
+
+fn stencil_ref_supported() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| host().is_some_and(|host| device_writes_stencil_ref(&host.device)))
+}
+
+fn device_writes_stencil_ref(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: plain feature query into sized struct.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&raw mut options).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+        )
+    }
+    .is_ok()
+        && options.PSSpecifiedStencilRefSupported.as_bool()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TwinOut {
+    Nothing,
+    Copy,
+    Depth,
+    CopyThenDepth,
+    OnePass,
+}
+
+fn twin_out_path(
+    has_plane: bool,
+    compute: bool,
+    whole: bool,
+    depth_kept: bool,
+    colour_kept: bool,
+    one_pass: impl FnOnce() -> bool,
+) -> TwinOut {
+    let depth = has_plane && !compute && !depth_kept;
+    match (colour_kept, depth) {
+        (true, false) => TwinOut::Nothing,
+        (true, true) => TwinOut::Depth,
+        (false, false) => TwinOut::Copy,
+        (false, true) if whole && one_pass() => TwinOut::OnePass,
+        (false, true) => TwinOut::CopyThenDepth,
+    }
+}
+
+#[cfg(test)]
+mod plane_tests {
+    use super::*;
+
+    fn two_steps(has_plane: bool, compute: bool, depth_kept: bool, colour_kept: bool) -> (bool, bool) {
+        if colour_kept {
+            return (false, has_plane && !depth_kept && !compute);
+        }
+        (true, has_plane && !compute && !depth_kept)
+    }
+
+    #[test]
+    fn one_pass_draws_both_planes_only_where_both_are_given_whole() {
+        let bools = [false, true];
+        for has_plane in bools {
+            for compute in bools {
+                for whole in bools {
+                    for depth_kept in bools {
+                        for colour_kept in bools {
+                            for supported in bools {
+                                let path = twin_out_path(has_plane, compute, whole, depth_kept, colour_kept, || supported);
+                                let both = has_plane && !compute && whole && !depth_kept && !colour_kept;
+                                assert_eq!(path == TwinOut::OnePass, both && supported);
+                                let given = match path {
+                                    TwinOut::Nothing => (false, false),
+                                    TwinOut::Copy => (true, false),
+                                    TwinOut::Depth => (false, true),
+                                    TwinOut::CopyThenDepth | TwinOut::OnePass => (true, true),
+                                };
+                                assert_eq!(given, two_steps(has_plane, compute, depth_kept, colour_kept));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_plane_passes_compile() {
+        use windows::core::s;
+        compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1")).expect("the corners");
+        for steps in [false, true] {
+            for stencil in [false, true] {
+                compile(plane_source(steps, stencil), s!("plane"), s!("ps_5_1")).expect("a plane's pass");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plane_twins_kind_names_the_depth_view() {
+        assert_eq!(plane_kind(DXGI_FORMAT(44), DXGI_FORMAT(53)), (true, DXGI_FORMAT(45)));
+        assert_eq!(plane_kind(DXGI_FORMAT(19), DXGI_FORMAT(39)), (false, DXGI_FORMAT(20)));
+        assert_eq!(plane_kind(DXGI_FORMAT(20), DXGI_FORMAT(39)), (false, DXGI_FORMAT(20)));
+    }
+}
+
+/// Views of twins the pass reads, in a heap of ours used as a ring, a pair
+/// a draw (the depth plane's twin and the stencil plane's).
+const PLANE_VIEWS: u32 = 512;
 
 /// What the pass draws with: the heap of its views of twins, and per kind
-/// of twin (16-bit steps or floats) and depth format the root signature
-/// and pipeline, made when first needed (`None`: the host refused).
+/// of twin (16-bit steps or floats), with the stencil plane or without, and
+/// depth format the root signature and pipeline, made when first needed.
 struct PlanePass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
     step: u32,
     next: AtomicU32,
-    made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
+    made: Mutex<Vec<((bool, bool, i32), Option<PlanePipeline>)>>,
 }
 
 /// The pass's root signature and pipeline for one kind of twin and one
@@ -4069,34 +4207,49 @@ pub(crate) fn compile(
 
 impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
-    /// or of floats and the depth format `format`.
-    fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+    /// or of floats, with the stencil plane's twin or without (`stencil`),
+    /// and the depth format `format`.
+    fn pipeline(&self, steps: bool, stencil: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        let key = (steps, stencil, format.0);
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
+        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == key) {
             return pipeline.clone();
         }
-        let pipeline = match Self::make(steps, format) {
+        let made_now = host()
+            .ok_or_else(windows::core::Error::empty)
+            .and_then(|host| Self::make(&host.device, steps, stencil, format));
+        let pipeline = match made_now {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(
                     error = %e,
                     steps,
+                    stencil,
                     format = format.0,
                     "depth planes: no pipeline to draw one from its twin; such planes stay as they are"
                 );
                 None
             }
         };
-        made.push((steps, format.0, pipeline.clone()));
+        made.push((key, pipeline.clone()));
         pipeline
     }
 
-    fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
+    fn make(
+        device: &ID3D12Device,
+        steps: bool,
+        stencil: bool,
+        format: DXGI_FORMAT,
+    ) -> windows::core::Result<PlanePipeline> {
         use windows::core::s;
-        let device = &host().ok_or_else(windows::core::Error::empty)?.device;
         let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
-        let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
-        let ps = compile(source, s!("plane"), s!("ps_5_1"))?;
+        let ps = compile(plane_source(steps, stencil), s!("plane"), s!("ps_5_1"))?;
+        let replace = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_REPLACE,
+            StencilDepthFailOp: D3D12_STENCIL_OP_REPLACE,
+            StencilPassOp: D3D12_STENCIL_OP_REPLACE,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -4106,7 +4259,7 @@ impl PlanePass {
         unsafe {
             let range = D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 1,
+                NumDescriptors: 1 + u32::from(stencil),
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -4133,12 +4286,24 @@ impl PlanePass {
                     DepthClipEnable: true.into(),
                     ..Default::default()
                 },
-                // Every texel is written; stencil stays off.
-                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
-                    DepthEnable: true.into(),
-                    DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
-                    DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
-                    ..Default::default()
+                DepthStencilState: if stencil {
+                    D3D12_DEPTH_STENCIL_DESC {
+                        DepthEnable: true.into(),
+                        DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                        DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                        StencilEnable: true.into(),
+                        StencilReadMask: 0xFF,
+                        StencilWriteMask: 0xFF,
+                        FrontFace: replace,
+                        BackFace: replace,
+                    }
+                } else {
+                    D3D12_DEPTH_STENCIL_DESC {
+                        DepthEnable: true.into(),
+                        DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                        DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                        ..Default::default()
+                    }
                 },
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 DSVFormat: format,
@@ -4194,26 +4359,38 @@ fn record_plane_clear(list: &ID3D12GraphicsCommandList, depth: &ID3D12Resource) 
 /// scissor and topology and puts none of them back: the list records
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
+fn plane_kind(of: DXGI_FORMAT, twin: DXGI_FORMAT) -> (bool, DXGI_FORMAT) {
+    let format = DXGI_FORMAT(match of.0 {
+        44 => 45,
+        19 => 20,
+        typed => typed,
+    });
+    (twin.0 == 53, format)
+}
+
+fn one_pass_ready(depth: &ID3D12Resource, plane: &ID3D12Resource) -> bool {
+    if !stencil_ref_supported() {
+        return false;
+    }
+    // SAFETY: live resources.
+    let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
+    let (steps, format) = plane_kind(of.Format, twin.Format);
+    plane_pass().is_some_and(|pass| pass.pipeline(steps, true, format).is_some())
+}
+
 fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
+    stencil: Option<&ID3D12Resource>,
 ) {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
-    // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
-    // typeless one floats, read as R32_FLOAT (41). The depth view names
-    // the depth-stencil format of the texture's family (44: 45, 19: 20).
-    let steps = twin.Format.0 == 53;
-    let format = DXGI_FORMAT(match of.Format.0 {
-        44 => 45,
-        19 => 20,
-        typed => typed,
-    });
-    let Some((root, pipeline)) = pass.pipeline(steps, format) else {
+    let (steps, format) = plane_kind(of.Format, twin.Format);
+    let Some((root, pipeline)) = pass.pipeline(steps, stencil.is_some(), format) else {
         return;
     };
     let slices = u32::from(of.DepthOrArraySize);
@@ -4221,8 +4398,6 @@ fn record_plane_pass(
     if slices == 0 || mips == 0 {
         return;
     }
-    // Bind invariant descriptor heap, root signature, PSO and topology once
-    // before the (slice, mip) loop instead of re-binding on every subresource.
     // SAFETY: an open list; the pass's heap, root signature and pipeline live
     // for the process.
     unsafe {
@@ -4235,9 +4410,9 @@ fn record_plane_pass(
     }
     for slice in 0..slices {
         for mip in 0..mips {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
-            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
+            let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % (PLANE_VIEWS / 2)) * 2;
+            let view = |fmt: i32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(fmt),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -4270,12 +4445,16 @@ fn record_plane_pass(
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
                 ptr: pass.gpu + u64::from(slot * pass.step),
             };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
+            // SAFETY: an open list; a pair of slots in our heap; live resources.
             unsafe {
                 host.device
-                    .CreateShaderResourceView(plane, Some(&view), cpu);
+                    .CreateShaderResourceView(plane, Some(&view(if steps { 57 } else { 41 })), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+                if let Some(stencil) = stencil {
+                    let cpu_s = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + pass.step as usize };
+                    host.device.CreateShaderResourceView(stencil, Some(&view(62)), cpu_s);
+                    crate::shows::wrote(cpu_s, Some(stencil), "as a pass's view of a stencil plane");
+                }
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -8505,8 +8684,12 @@ impl Host {
         }
     }
 
-    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
+    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send when
+    /// `LARP_CARD_TIMES` (`crate::cardzones::times`) is enabled (Larp-Navi `f8bc30b6`, GPL-3.0).
     fn card_clock(&self) -> Option<&'static CardClock> {
+        if !crate::cardzones::times() {
+            return None;
+        }
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
@@ -8665,14 +8848,17 @@ impl Host {
                 });
             }
             for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                for r in &send.regions {
+                    copies.push(CopyRef {
+                        class,
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: r.offset,
+                        at: r.at,
+                        len: r.len,
+                    });
+                }
             }
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
@@ -8699,7 +8885,7 @@ impl Host {
                 Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_bytes = retired_bytes.saturating_add(send.total_len as usize);
                     retired_up.push(send.upload);
                 }
                 retired_shadows.push(send.copy);
@@ -8737,7 +8923,9 @@ impl Host {
                     ..Default::default()
                 }]);
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    for r in &send.regions {
+                        list.CopyBufferRegion(&send.copy.buffer, r.at, &send.upload, r.offset, r.len);
+                    }
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -8757,7 +8945,7 @@ impl Host {
         let mut retired_bytes: usize = 0;
         for send in owned {
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_bytes = retired_bytes.saturating_add(send.total_len as usize);
                 retired_up.push(send.upload);
             }
             held.push(send.copy);
@@ -8776,17 +8964,20 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                })
-                .collect();
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.len());
+            for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                for r in &send.regions {
+                    copies.push(CopyUp {
+                        class,
+                        to: send.copy.buffer.clone(),
+                        from: send.upload.clone(),
+                        offset: r.offset,
+                        at: r.at,
+                        len: r.len,
+                    });
+                }
+            }
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -8815,7 +9006,9 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    for r in &send.regions {
+                        list.CopyBufferRegion(&send.copy.buffer, r.at, &send.upload, r.offset, r.len);
+                    }
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -13532,38 +13725,59 @@ impl HostList {
         }
         // Off, or the census: every copy and pass is made.
         let keep = crate::resource::twin_keep() == crate::resource::TwinKeep::Keep;
-        let plane_kept = keep && found_plane;
-        if keep && found & TWIN_COLOUR != 0 {
-            if twin.plane.is_none() || plane_kept || self.compute {
-                return;
+        let path = twin_out_path(
+            twin.plane.is_some(),
+            self.compute,
+            sub == crate::barriers::WHOLE,
+            keep && found_plane,
+            keep && found & TWIN_COLOUR != 0,
+            || {
+                twin.through.is_some()
+                    && twin.plane.as_ref().is_some_and(|plane| one_pass_ready(&depth.texture, &plane.texture))
+            },
+        );
+        match path {
+            TwinOut::Nothing => return,
+            TwinOut::Copy | TwinOut::CopyThenDepth => {
+                if !self.twin_copy(depth, twin, sub, false) {
+                    return;
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+                if path == TwinOut::Copy {
+                    return;
+                }
             }
-            // The depth plane's pass alone (noted as twin_copy notes it).
-            self.holds_twin(twin);
-            {
-                let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-                named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            TwinOut::Depth | TwinOut::OnePass => {
+                self.holds_twin(twin);
+                {
+                    let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+                    named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+                }
+                crate::cardzones::own(self, "layer: depth textures and their twins");
+                #[cfg(feature = "diagnostics")]
+                if path == TwinOut::OnePass {
+                    crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+                }
             }
-            crate::cardzones::own(self, "layer: depth textures and their twins");
-        } else {
-            if !self.twin_copy(depth, twin, sub, false) {
-                return;
-            }
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         }
         let Some(plane) = &twin.plane else { return };
-        if self.compute || plane_kept {
+        if path != TwinOut::OnePass && self.first_plane_cleared(depth) {
             return;
         }
-        if self.first_plane_cleared(depth) {
-            return;
-        }
+        let stencil = (path == TwinOut::OnePass).then_some(&twin.colour);
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            if let Some(stencil) = stencil {
+                self.own_use(stencil, PIXEL_SHADER_RESOURCE);
+            }
+            record_plane_pass(&self.list, &depth.texture, &plane.texture, stencil.map(|s| &s.texture));
             self.own_use(plane, UNORDERED_ACCESS);
+            if let Some(stencil) = stencil {
+                self.own_use(stencil, UNORDERED_ACCESS);
+            }
             crate::barriers::record_textures(&self.list, &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
@@ -19188,6 +19402,16 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Reserves `bytes` of the card's own local VRAM for this process via
+    /// `IDXGIAdapter3::SetVideoMemoryReservation` (`LARP_VRAM_RESERVE`, LumeGX-RDNA1 GPL-3.0).
+    pub(crate) fn reserve_video_memory(&self, bytes: u64) -> windows::core::Result<()> {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return Err(windows::core::Error::empty());
+        };
+        // SAFETY: live IDXGIAdapter3 on node 0.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.

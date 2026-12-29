@@ -1,6 +1,16 @@
 /target
+/target-*
+/runtime/
+/.agents/
+/benchmarks/runs/
 **/*.rs.bk
+**/*.pdb
+**/*.dmp
+**/game-dir.txt
+**/opus.dll
+/user.env
+/user.ps1
 
-# Steam launchers built by launcher/build.cmd (written one folder above it)
+# Standalone launchers built outside Cargo
 /Larp-Navi.exe
 /Larp-Navi Seletor.exe

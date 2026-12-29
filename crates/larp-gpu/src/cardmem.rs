@@ -623,9 +623,104 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     )
 }
 
+/// Local VRAM budget threshold below which `LARP_VRAM_RESERVE=auto` activates (10 GiB).
+const SMALL_CARD_BUDGET: u64 = 10 << 30;
+/// Minimum change in reservation target before issuing another DXGI reservation call.
+const RESERVE_STEP: u64 = 64 << 20;
+/// Consecutive DXGI refusals before stopping reservation attempts.
+const RESERVE_TRIES: u32 = 3;
+
+fn reserve_for(val: Option<&str>, budget: u64) -> bool {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => budget != 0 && budget < SMALL_CARD_BUDGET,
+    }
+}
+
+fn reserve_target(available: u64, current: u64, budget: u64) -> u64 {
+    available.max(current).min(budget)
+}
+
+fn reserve_due(target: u64, set: Option<u64>, current: u64) -> bool {
+    target != 0
+        && set.is_none_or(|s| {
+            s.abs_diff(target) >= RESERVE_STEP || current.saturating_add(RESERVE_STEP) <= target
+        })
+}
+
+struct Reservation {
+    on: Option<bool>,
+    set: Option<u64>,
+    refused: u32,
+}
+
+static RESERVATION: std::sync::Mutex<Reservation> =
+    std::sync::Mutex::new(Reservation { on: None, set: None, refused: 0 });
+
+/// Once a second (`crate::hostmem`), reserves the layer's local VRAM budget on small cards
+/// (`< 10 GiB`, e.g. 8 GB RX 5700) via `IDXGIAdapter3::SetVideoMemoryReservation` so WDDM does
+/// not leave evicted textures stranded in shared PCIe RAM after a transient spike
+/// (`LARP_VRAM_RESERVE=0` disables; adapted from LumeGX-RDNA1, GPL-3.0, SonicRaT).
+pub(crate) fn reserve_second(own: [u64; 4]) {
+    let Some(host) = crate::host::host() else { return };
+    let mut r = RESERVATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let [system, _, available, current] = own;
+    let on = *r.on.get_or_insert_with(|| {
+        let env = std::env::var("LARP_VRAM_RESERVE").ok();
+        let on = reserve_for(env.as_deref(), system);
+        tracing::info!(
+            on,
+            budget_mb = system >> 20,
+            "card memory reservation (LARP_VRAM_RESERVE=auto on < 10 GiB VRAM; 0 disables)"
+        );
+        on
+    });
+    if !on || r.refused >= RESERVE_TRIES {
+        return;
+    }
+    let target = reserve_target(available, current, system);
+    if !reserve_due(target, r.set, current) {
+        return;
+    }
+    match host.reserve_video_memory(target) {
+        Ok(()) => {
+            if r.set.is_none() {
+                tracing::info!(
+                    asked_mb = target >> 20,
+                    available_mb = available >> 20,
+                    budget_mb = system >> 20,
+                    "card memory: reserved local VRAM for process (LARP_VRAM_RESERVE)"
+                );
+            }
+            (r.set, r.refused) = (Some(target), 0);
+        }
+        Err(e) => {
+            r.refused += 1;
+            if r.refused == 1 {
+                tracing::warn!(error = %e, asked_mb = target >> 20, "card memory: VRAM reservation refused (harmless)");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::packs_on;
+    use super::{packs_on, reserve_due, reserve_for, reserve_target};
+
+    #[test]
+    fn vram_reserve_defaults_on_small_cards_and_steps_by_64mb() {
+        let gb = |n: u64| n << 30;
+        assert!(reserve_for(None, gb(7)));
+        assert!(!reserve_for(None, gb(12)));
+        assert!(!reserve_for(Some("0"), gb(7)));
+        assert!(reserve_for(Some("1"), gb(16)));
+        assert_eq!(reserve_target(gb(6), gb(5), gb(7)), gb(6));
+        assert_eq!(reserve_target(gb(4), gb(6), gb(7)), gb(6));
+        assert!(reserve_due(gb(6), None, 0));
+        assert!(!reserve_due(gb(6), Some(gb(6)), gb(6)));
+        assert!(reserve_due(gb(6), Some(gb(6) - (64 << 20)), gb(6)));
+    }
 
     #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
