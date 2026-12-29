@@ -238,6 +238,18 @@ pub fn loop_report() -> bool {
 
 /// Whether this process runs under Wine (ntdll exports `wine_get_version`), as `larp-gpu`'s
 /// `host::on_wine` tells: the default of the translator switches measured on Windows only.
+/// Larp-Navi `da33329b` omitted the raw-buffer index clamp on native AMD for view-heap and
+/// mesh-emu handles. On RX 5700 that faults the GPU (page fault in `mesh fast` scenes), so it
+/// is opt-in here: `LARP_AMD_RAW_UNCLAMPED=1`. Default keeps every clamp.
+pub fn amd_raw_unclamped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_AMD_RAW_UNCLAMPED").is_ok_and(|v| v == "1")
+            && lower::host_is_amd()
+            && !on_wine()
+    })
+}
+
 pub(super) fn on_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(|| {

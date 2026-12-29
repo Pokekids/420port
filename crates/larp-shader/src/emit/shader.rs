@@ -592,7 +592,7 @@ impl Shader {
         // hardware SRD-bounded (`V#` `num_records <= 0x7fff_0000`), unlocking
         // RDNA's free 12-bit `inst_offset` folding while root descriptors,
         // NVIDIA, and Wine/vkd3d stay clamped.
-        let amd_native = super::lower::host_is_amd() && !super::on_wine();
+        let amd_native = super::amd_raw_unclamped();
         let typed_bounded = matches!(opcode, 68 | 69) && amd_native;
         let is_emu_handle = |h: V| {
             self.emu_srv == Some(h)

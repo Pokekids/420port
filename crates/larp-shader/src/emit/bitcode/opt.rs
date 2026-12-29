@@ -7276,7 +7276,7 @@ impl Module {
                     && self.funcs[hf as usize].name == "dx.op.createHandleFromHeap"
                     && let Some(&slot_idx) = hargs.get(1)
                     && matches!(self.op_of(slot_idx), Some(Op::Select(..)))
-                    && !(super::super::lower::host_is_amd() && !super::super::on_wine())
+                    && !super::super::amd_raw_unclamped()
                 {
                     continue;
                 }
