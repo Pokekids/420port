@@ -134,7 +134,6 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
-    "LARP_BVH_BOX_KEYS",
     "LARP_BVH_FENCES",
     "LARP_COHERENT_VIEWS",
     "LARP_DEFER_DISCARDS",
@@ -156,7 +155,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_EMPTY_WALKS",
     "LARP_AMD_BRANCHES",
     "LARP_AMD_FAST_FP",
-    "LARP_AMD_RAW_UNCLAMPED",
     "LARP_CASCADE_POINT",
     "LARP_RDNA_FLOAT",
     "LARP_F16_HW_CVT",
@@ -166,5 +164,4 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_SHAPE",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
-    "LARP_SAFE_FMAD",
 ];

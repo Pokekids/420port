@@ -258,7 +258,6 @@ pub(crate) struct Types {
     pub bind: Ty,
     pub cbuf_ret: Ty,
     pub res_ret: Ty,
-    pub res_ret_i32: Ty,
 }
 
 /// What a mesh shader declares beyond its thread-group size.
@@ -360,10 +359,6 @@ pub(crate) struct Shader {
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
-    /// True when `wave_size` is only a performance hint (e.g. Wave32 on AMD RDNA
-    /// for `!console_lanes` compute shaders) and does not require flattening
-    /// non-multiple-of-wave thread-group dimensions ([`Shader::flat_group`]).
-    pub wave_size_hint: bool,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -378,15 +373,13 @@ pub(crate) struct Shader {
     emu_srv1: Option<V>,
     emu_uav1: Option<V>,
     pub vertex_lanes: bool,
+    pub refused: Option<&'static str>,
 }
 
 impl Shader {
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
     pub fn flat_group(&self) -> bool {
-        if self.wave_size_hint {
-            return false;
-        }
         match (self.threads, self.wave_size, self.mesh) {
             (Some(t), Some(wave), None) => {
                 wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
@@ -430,7 +423,6 @@ impl Shader {
         let bind = m.named_struct("dx.types.ResBind", vec![i32, i32, i32, i8]);
         let cbuf_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32, i32, i32, i32]);
         let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32, f32, f32, f32, i32]);
-        let res_ret_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32, i32, i32, i32, i32]);
         let main_ty = m.func_ty(void, vec![]);
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
@@ -447,7 +439,6 @@ impl Shader {
                 bind,
                 cbuf_ret,
                 res_ret,
-                res_ret_i32,
             },
             pixel,
             inputs: Vec::new(),
@@ -466,7 +457,6 @@ impl Shader {
             coherent_views: false,
             threads: None,
             wave_size: None,
-            wave_size_hint: false,
             lds_dwords: 0,
             lds: None,
             main,
@@ -477,6 +467,7 @@ impl Shader {
             emu_srv1: None,
             emu_uav1: None,
             vertex_lanes: false,
+            refused: None,
         }
     }
 
@@ -523,6 +514,8 @@ impl Shader {
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
+    pub fn uses_lds(&self) -> bool { self.lds.is_some() }
+
     pub fn op(
         &mut self,
         block: usize,
@@ -532,49 +525,9 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
-        self.op_inner(block, name, attr, ret, opcode, args, true)
-    }
-
-    /// Calls `dx.op.rawBufferLoad.i32` (opcode 139) returning
-    /// `%dx.types.ResRet.i32`. When `proven_in_bounds` is true, the caller has
-    /// statically proved `byte_offset <= 0x7fff_ffc0`, so the Blackwell
-    /// `UMin(0x7fff_ffc0)` clamp is safely omitted.
-    pub fn raw_buffer_load_i32(
-        &mut self,
-        block: usize,
-        handle: V,
-        byte_offset: V,
-        mask: u8,
-        align: u32,
-        proven_in_bounds: bool,
-    ) -> V {
-        let iu = self.m.undef(self.t.i32);
-        let m = self.m.i8(mask);
-        let a = self.m.i32(align);
-        let ret = self.t.res_ret_i32;
-        self.op_inner(
-            block,
-            "rawBufferLoad.i32",
-            Attr::ReadOnly,
-            ret,
-            139,
-            &[handle, byte_offset, iu, m, a],
-            !proven_in_bounds,
-        )
-    }
-
-    fn op_inner(
-        &mut self,
-        block: usize,
-        name: &str,
-        attr: Attr,
-        ret: Ty,
-        opcode: u32,
-        args: &[V],
-        clamp: bool,
-    ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
+        if self.vertex_lanes && self.refused.is_none() { self.refused = vertex_refusal(name); }
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -586,33 +539,13 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
-        // Only raw buffer opcodes (139/140, cap 0x7fff_ffc0) may omit the
-        // clamp when statically proven in bounds; on native Windows AMD D3D12,
-        // typed ops (68/69) and view-heap raw buffer ops (139/140/78/79) are
-        // hardware SRD-bounded (`V#` `num_records <= 0x7fff_0000`), unlocking
-        // RDNA's free 12-bit `inst_offset` folding while root descriptors,
-        // NVIDIA, and Wine/vkd3d stay clamped.
-        let amd_native = super::amd_raw_unclamped();
-        let typed_bounded = matches!(opcode, 68 | 69) && amd_native;
-        let is_emu_handle = |h: V| {
-            self.emu_srv == Some(h)
-                || self.emu_srv1 == Some(h)
-                || self.emu_uav == Some(h)
-                || self.emu_uav1 == Some(h)
-        };
-        let raw_heap_bounded = matches!(opcode, 139 | 140 | 78 | 79)
-            && amd_native
-            && args
-                .first()
-                .is_some_and(|&h| self.m.is_heap_buffer_handle(h) || is_emu_handle(h));
-        let clamp = !typed_bounded && !raw_heap_bounded && (clamp || !matches!(opcode, 139 | 140));
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 if clamp => {
+            139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
@@ -1075,13 +1008,7 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(self) -> Vec<u8> {
-        self.finish_checked().unwrap_or_else(|why| panic!("unexpected shader refusal: {why}"))
-    }
-
-    /// Runs optimization passes, verifies post-DCE vertex-mode constraints when
-    /// `vertex_lanes` is active, and encodes the finished DXIL container.
-    pub fn finish_checked(mut self) -> Result<Vec<u8>, &'static str> {
+    pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1097,10 +1024,7 @@ impl Shader {
             .map(|(id, _)| id as u32)
             .collect();
         self.m.set_strict_outputs(strict_outputs);
-        self.m
-            .set_allow_fmad_contract(fast_fp || super::safe_fmad_enabled());
-        self.m
-            .set_rdna_legacy_mul(super::lower::rdna_float_bits() & 2 != 0);
+        self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
@@ -1127,16 +1051,6 @@ impl Shader {
             }
         } else if self.m.usage().native_16bit {
             self.flags |= flags::NATIVE_16BIT_OPS;
-        }
-        if self.vertex_lanes {
-            if let Some(why) = self.m.first_vertex_refusal(vertex_refusal) {
-                return Err(why);
-            }
-            if self.m.uses_lds() {
-                return Err("mesh vertex mode: thread-group shared memory");
-            }
-            self.lds = None;
-            self.lds_dwords = 0;
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1653,7 +1567,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        Ok(container::build(&parts))
+        container::build(&parts)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
