@@ -376,6 +376,31 @@ fn parse_specular(set: &str) -> Option<Specular> {
     Some(Specular { share, sky })
 }
 
+/// The root argument (slot, dword) by which the title tells `CS_RayMiss` whose reflections it
+/// makes: `0` = opaque surfaces, `1` = see-through surfaces, `2` = water outdoors.
+/// Adapted from LumeGX-RDNA1 `37d57d3a` (GPL-3.0, SonicRaT / Ticklect).
+pub(crate) const MISS_WHOSE: (u8, u32) = (2, 0);
+pub(crate) const MISS_WATERS: u32 = 2;
+
+fn parse_water_reflections(val: Option<&str>) -> bool {
+    !matches!(val.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+/// Whether water outdoors keeps the sky reflections `CS_RayMiss` computes instead of being
+/// skipped or overwritten by the indoor specular stand-in (`LARP_WATER_REFLECTIONS`, on unless `0`).
+pub(crate) fn water_reflections() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("LARP_WATER_REFLECTIONS").ok();
+        let on = parse_water_reflections(val.as_deref());
+        tracing::info!(
+            on,
+            "ambient water reflections: outdoors water keeps sky cubemap reflections (LARP_WATER_REFLECTIONS=0 disables)"
+        );
+        on
+    })
+}
+
 /// Whether the reflection stand-in is asked for (`LARP_AMBIENT_SPECULAR`): only then does
 /// anything follow a dispatch of the miss program.
 pub(crate) fn specular_on() -> bool {
@@ -2078,6 +2103,14 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn water_reflections_switch_defaults_on_and_respects_zero() {
+        assert!(parse_water_reflections(None));
+        assert!(parse_water_reflections(Some("1")));
+        assert!(!parse_water_reflections(Some("0")));
+        assert!(!parse_water_reflections(Some("off")));
+    }
 
     #[test]
     fn v100_ambient_pipeline_test() {

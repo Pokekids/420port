@@ -472,6 +472,65 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// Shaders whose single-part indirect draws/dispatches are clamped on RX 5000 (RDNA 1)
+/// so corrupted argument counts cannot drop distant window glow / skin SSS or hang the GPU
+/// (adapted from LumeGX-RDNA1 `91d318d4`, GPL-3.0, SonicRaT).
+const SKIN_LIST_ALONE: &[&str] = &[
+    "456f02b52910aabc", // depth of field tiles
+    "81749e9de9a48b7b", // distant windows
+    "e3730d3d043e0d90", // light under skin: tiles
+    "139e01b0f71621d9", // light under skin: spread
+    "5661fc67ffeefd94", // distant windows' glow
+];
+
+fn skin_list_wanted(set: Option<&str>, rdna1: bool) -> bool {
+    match set.map(str::trim) {
+        Some("0") | Some("off") | Some("false") => false,
+        Some("1") | Some("on") | Some("true") => true,
+        _ => rdna1,
+    }
+}
+
+/// Whether RX 5000 skin SSS & distant window glow indirect bounds are active (`LARP_SKIN_LIST_BOUND`).
+pub(crate) fn skin_list_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = std::env::var("LARP_SKIN_LIST_BOUND").ok();
+        let rdna1 = larp_shader::emit::host_is_amd() && !larp_shader::emit::host_is_rdna2();
+        let on = skin_list_wanted(set.as_deref(), rdna1);
+        if on || set.is_some() {
+            tracing::info!(
+                on,
+                rx_5000 = rdna1,
+                "indirect works: skin SSS & distant windows glow clamped on RX 5000 (LARP_SKIN_LIST_BOUND=0 disables)"
+            );
+        }
+        on
+    })
+}
+
+/// True if `stages` contains a shader protected by [`skin_list_bound`].
+pub(crate) fn alone_matches<'a>(mut stages: impl Iterator<Item = &'a str>) -> bool {
+    skin_list_bound() && stages.any(|h| SKIN_LIST_ALONE.contains(&h))
+}
+
+/// Clamps an indirect draw/indexed/dispatch argument buffer into the list's device-local scratch
+/// buffer so valid counts pass through and corrupted counts run empty (`LARP_SKIN_LIST_BOUND`).
+pub(crate) fn bound_alone(
+    list: &HostList,
+    kind: u32,
+    stride: u32,
+    records: u32,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (kind, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
@@ -1198,6 +1257,14 @@ mod tests {
         clamp.release();
         copy.release();
         records
+    }
+
+    #[test]
+    fn skin_list_wanted_defaults_on_rdna1() {
+        assert!(super::skin_list_wanted(None, true));
+        assert!(!super::skin_list_wanted(None, false));
+        assert!(!super::skin_list_wanted(Some("0"), true));
+        assert!(super::skin_list_wanted(Some("1"), false));
     }
 
     #[test]

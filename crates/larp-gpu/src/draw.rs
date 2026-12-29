@@ -582,6 +582,10 @@ pub(crate) struct State {
     /// neither evict `memo` nor repeat `list.keep` / `list.hold_copy` locks.
     indirect_cache: [Option<IndirectCached>; 2],
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
+    /// Per-list draw/dispatch counters accumulated locally on the recording thread and flushed
+    /// once on `clear()` / `Drop` (adapted from Larp-Navi `3b69cc0e`, GPL-3.0: eliminates
+    /// cross-core atomic cache-line bouncing on every draw across 6 Zen 3 threads).
+    counts: [u64; 2],
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
 }
@@ -909,6 +913,14 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        if self.counts[0] != 0 {
+            DRAWN.fetch_add(self.counts[0], Ordering::Relaxed);
+            self.counts[0] = 0;
+        }
+        if self.counts[1] != 0 {
+            DISPATCHED.fetch_add(self.counts[1], Ordering::Relaxed);
+            self.counts[1] = 0;
+        }
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -2841,8 +2853,17 @@ impl State {
             input_index,
             input_copies,
             indirect_cache,
+            counts,
             recycled_clean,
         } = self;
+        if counts[0] != 0 {
+            DRAWN.fetch_add(counts[0], Ordering::Relaxed);
+            counts[0] = 0;
+        }
+        if counts[1] != 0 {
+            DISPATCHED.fetch_add(counts[1], Ordering::Relaxed);
+            counts[1] = 0;
+        }
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -4921,7 +4942,16 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
         let role = p.stages.first().and_then(|s| s.shader.ambient);
+        let is_water_miss = role == Some(crate::ambient::Role::Miss)
+            && crate::ambient::water_reflections()
+            && self.user_value(
+                true,
+                crate::ambient::MISS_WHOSE.0,
+                RootType::Constants,
+                crate::ambient::MISS_WHOSE.1,
+            ) == crate::ambient::MISS_WATERS;
         let can_skip_miss = role == Some(crate::ambient::Role::Miss)
+            && !is_water_miss
             && crate::ambient::replace_miss()
             && p.stages.first().is_some_and(|s| {
                 s.translated().used.iter().filter(|u| u.kind == ResourceType::Uav).count() == 1
@@ -4960,7 +4990,7 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 self.note_views(list, true, None);
-                DISPATCHED.fetch_add(1, Ordering::Relaxed);
+                self.counts[1] += 1;
                 self.host_roots[1] = 0;
                 self.host_pipeline = 0;
                 self.sent.begin(true);
@@ -5000,7 +5030,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.counts[1] += 1;
         if let Some(role) = role
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
@@ -5114,7 +5144,16 @@ impl State {
             DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
             DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
         };
-        if role == Role::Miss && !crate::ambient::specular_on() {
+        if role == Role::Miss
+            && (!crate::ambient::specular_on()
+                || (crate::ambient::water_reflections()
+                    && self.user_value(
+                        true,
+                        crate::ambient::MISS_WHOSE.0,
+                        RootType::Constants,
+                        crate::ambient::MISS_WHOSE.1,
+                    ) == crate::ambient::MISS_WATERS))
+        {
             return false;
         }
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
@@ -6110,7 +6149,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    self.counts[0] += 1;
                     true
                 }
                 Err(_) => false,
@@ -6594,7 +6633,7 @@ impl State {
             crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
             crate::mesh_emu::STAT_DIRECT_VERTS
                 .fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts[0] += 1;
             return true;
         }
 
@@ -6675,7 +6714,7 @@ impl State {
             self.topology_set = false;
             self.set_topology(list, t);
         }
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.counts[0] += 1;
         true
     }
 
@@ -6769,7 +6808,7 @@ impl State {
         if !fast.used.swap(true, Ordering::Relaxed) {
             tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast direct executed");
         }
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.counts[0] += 1;
         true
     }
 
@@ -6868,7 +6907,7 @@ impl State {
         if !fast.used.swap(true, Ordering::Relaxed) {
             tracing::info!(pipeline = %p.name, indexed = fast.indexed, direct = direct_groups != 0, "mesh fast batched executed");
         }
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.counts[0] += 1;
         true
     }
 
@@ -7029,7 +7068,7 @@ impl State {
         if !fast.used.swap(true, Ordering::Relaxed) {
             tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast indirect executed");
         }
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.counts[0] += 1;
         true
     }
 
@@ -7278,7 +7317,7 @@ impl State {
             } else {
                 crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
             }
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts[0] += 1;
             return true;
         }
 
@@ -7465,7 +7504,7 @@ impl State {
             self.topology_set = false;
             self.set_topology(list, t);
         }
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.counts[0] += 1;
         true
     }
 
@@ -8958,7 +8997,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts[0] += 1;
         }
         self.queried(list, ran);
         if !ran {
@@ -9266,7 +9305,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts[0] += 1;
         }
         self.queried(list, ran);
         if !ran {
@@ -9473,9 +9512,16 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let alone = parts.is_none()
+                && matches!(kind, DRAW | INDEXED | DISPATCH)
+                && crate::indirect::alone_matches(p.stages.iter().map(|s| s.shader.hash.as_str()));
+            let unclamped = parts.is_none() && !alone;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if alone {
+                let count_ref = counter.as_ref().map(|(s, at, _)| (&s.buffer, s.offset(*at)));
+                crate::indirect::bound_alone(list, kind, stride, max, (&args.buffer, offset), count_ref)
+                    .or_else(|| Some((args.buffer.clone(), offset)))
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -9547,7 +9593,7 @@ impl State {
             });
             #[cfg(feature = "diagnostics")]
             self.note_views(list, true, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.counts[1] += 1;
             self.host_roots[1] = 0;
             self.host_pipeline = 0;
             self.sent.begin(true);
@@ -9606,7 +9652,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.counts[1] += 1;
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on(role)
                 && self.ambient(list, p, role)
@@ -9616,7 +9662,7 @@ impl State {
                 self.sent.begin(true);
             }
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts[0] += 1;
         }
         true
     }

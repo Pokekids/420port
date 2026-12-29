@@ -721,6 +721,7 @@ impl Rotations {
             }
             len = 8;
         }
+        let use_avx2 = xma_simd_enabled();
         while len <= m {
             let half = len / 2;
             let wr = &self.twiddle_re[half - 1..][..half];
@@ -728,10 +729,131 @@ impl Rotations {
             for (rc, ic) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
                 let (are, bre) = rc.split_at_mut(half);
                 let (aim, bim) = ic.split_at_mut(half);
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    // SAFETY: `xma_simd_enabled()` verifies AVX2 support at runtime.
+                    unsafe { butterfly_block_avx2(are, aim, bre, bim, wr, wi) };
+                    continue;
+                }
                 butterfly_block(are, aim, bre, bim, wr, wi);
             }
             len <<= 1;
         }
+    }
+}
+
+/// Whether 4-wide AVX2 `f64` XMA IMDCT butterflies are enabled (`LARP_XMA_SIMD`, on unless `0`
+/// when the CPU supports AVX2; adapted from LumeGX-RDNA1 `ece0fa65`, GPL-3.0, SonicRaT).
+fn xma_simd_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        let hw = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let hw = false;
+        let off = matches!(
+            std::env::var("LARP_XMA_SIMD").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false")
+        );
+        hw && !off
+    })
+}
+
+/// Four `f64` butterflies per iteration with AVX2 (no FMA, so bits match [`butterfly_block`]).
+///
+/// # Safety
+/// Caller must ensure the host CPU supports AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn butterfly_block_avx2(
+    are: &mut [f64],
+    aim: &mut [f64],
+    bre: &mut [f64],
+    bim: &mut [f64],
+    wr: &[f64],
+    wi: &[f64],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let half = are
+        .len()
+        .min(aim.len())
+        .min(bre.len())
+        .min(bim.len())
+        .min(wr.len())
+        .min(wi.len());
+    let lanes = half & !3;
+    for at in (0..lanes).step_by(4) {
+        // SAFETY: `at + 4 <= lanes <= half`; slices are disjoint.
+        unsafe {
+            let cr = _mm256_loadu_pd(wr.as_ptr().add(at));
+            let ci = _mm256_loadu_pd(wi.as_ptr().add(at));
+            let br = _mm256_loadu_pd(bre.as_ptr().add(at));
+            let bi = _mm256_loadu_pd(bim.as_ptr().add(at));
+            let tr = _mm256_sub_pd(_mm256_mul_pd(br, cr), _mm256_mul_pd(bi, ci));
+            let ti = _mm256_add_pd(_mm256_mul_pd(br, ci), _mm256_mul_pd(bi, cr));
+            let ar = _mm256_loadu_pd(are.as_ptr().add(at));
+            let ai = _mm256_loadu_pd(aim.as_ptr().add(at));
+            _mm256_storeu_pd(bre.as_mut_ptr().add(at), _mm256_sub_pd(ar, tr));
+            _mm256_storeu_pd(bim.as_mut_ptr().add(at), _mm256_sub_pd(ai, ti));
+            _mm256_storeu_pd(are.as_mut_ptr().add(at), _mm256_add_pd(ar, tr));
+            _mm256_storeu_pd(aim.as_mut_ptr().add(at), _mm256_add_pd(ai, ti));
+        }
+    }
+    if lanes < half {
+        butterfly_block(
+            &mut are[lanes..half],
+            &mut aim[lanes..half],
+            &mut bre[lanes..half],
+            &mut bim[lanes..half],
+            &wr[lanes..half],
+            &wi[lanes..half],
+        );
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn xma_avx2_butterflies_match_scalar_bit_for_bit() {
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    for n in [128usize, 256, 512] {
+        let r = Rotations::new(n);
+        let m = n / 2;
+        let mut re_s: Vec<f64> = (0..m).map(|i| ((i * 7919) % 97) as f64 - 48.0).collect();
+        let mut im_s: Vec<f64> = (0..m).map(|i| ((i * 6271) % 89) as f64 - 44.0).collect();
+        let mut re_v = re_s.clone();
+        let mut im_v = im_s.clone();
+        let mut len = 8;
+        while len <= m {
+            let half = len / 2;
+            let wr = &r.twiddle_re[half - 1..][..half];
+            let wi = &r.twiddle_im[half - 1..][..half];
+            for (rc, ic) in re_s.chunks_exact_mut(len).zip(im_s.chunks_exact_mut(len)) {
+                let (are, bre) = rc.split_at_mut(half);
+                let (aim, bim) = ic.split_at_mut(half);
+                butterfly_block(are, aim, bre, bim, wr, wi);
+            }
+            for (rc, ic) in re_v.chunks_exact_mut(len).zip(im_v.chunks_exact_mut(len)) {
+                let (are, bre) = rc.split_at_mut(half);
+                let (aim, bim) = ic.split_at_mut(half);
+                // SAFETY: AVX2 checked above.
+                unsafe { butterfly_block_avx2(are, aim, bre, bim, wr, wi) };
+            }
+            len <<= 1;
+        }
+        assert_eq!(
+            re_v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            re_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "re mismatch for n={n}"
+        );
+        assert_eq!(
+            im_v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            im_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "im mismatch for n={n}"
+        );
     }
 }
 

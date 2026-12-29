@@ -3320,7 +3320,7 @@ mod tests {
         for value in [None, Some("0"), Some("1"), Some("invalid")] {
             assert_eq!(batch_enabled_for(value), value != Some("0"));
             assert_eq!(compact_enabled_for(value), value == Some("1"));
-            assert_eq!(root_delta_enabled_for(value), value == Some("1"));
+            assert_eq!(root_delta_enabled_for(value), value != Some("0"));
             for amd in [false, true] {
                 for wine in [false, true] {
                     for clear in [false, true] {

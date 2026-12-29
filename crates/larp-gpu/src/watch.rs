@@ -1512,8 +1512,8 @@ pub fn kernel_wrote(at: usize, len: usize) {
 struct Spans {
     /// To tell them apart.
     next: u64,
-    /// Reads under way: number, start and end.
-    reads: Vec<(u64, usize, usize)>,
+    /// Reads under way: number, start, end and the thread that reads.
+    reads: Vec<(u64, usize, usize, u32)>,
     /// Changes: number, start, end, and whether under way (else waiting for
     /// the reads over its bytes to end; no read begins over them meanwhile,
     /// so that one read after another cannot keep a change waiting).
@@ -1558,9 +1558,23 @@ fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
 impl Spans {
     fn read(&mut self, at: usize, end: usize) -> Span {
         self.next += 1;
-        self.reads.push((self.next, at, end));
+        self.reads.push((self.next, at, end, thread()));
         Span(self.next, false)
     }
+
+    /// Whether a fault of `thread` at `at` waits for a change of mapping there to end:
+    /// for a thread with an active read of its own, only a change that has already begun
+    /// (LumeGX-RDNA1 `4b026b79`, GPL-3.0 — prevents self-read fault deadlock).
+    fn waited_out(&self, at: usize, thread: u32) -> bool {
+        let reads = self.reads.iter().any(|r| r.3 == thread);
+        self.changes.iter().any(|&(_, from, to, begun)| from <= at && at < to && (begun || !reads))
+    }
+}
+
+/// The calling thread's OS ID (safe even during thread teardown when TLS is gone).
+fn thread() -> u32 {
+    // SAFETY: plain Win32 query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
 /// A read's or a change's place in [`SPANS`] (its number, and whether a
@@ -1687,7 +1701,8 @@ fn install_gap() {
         if (what != READ && what != WRITE) || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
+        let thread = thread();
+        let held = |s: &Spans| s.waited_out(at, thread);
         let mut s = spans();
         if held(&s) {
             while held(&s) {
@@ -2702,5 +2717,20 @@ mod tests {
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
         );
+    }
+
+    #[test]
+    fn a_reading_thread_waits_for_changes_under_way_alone() {
+        let s = Spans {
+            next: 3,
+            reads: vec![(1, 0x1000, 0x2000, 7)],
+            changes: vec![(2, 0x1000, 0x3000, false), (3, 0x8000, 0x9000, true)],
+            waiting: 0,
+        };
+        let of = |at| [7, 8].map(|thread| s.waited_out(at, thread));
+        assert_eq!(of(0x1800), [false, true]);
+        assert_eq!(of(0x2800), [false, true]);
+        assert_eq!(of(0x8000), [true, true]);
+        assert_eq!(of(0x9000), [false, false]);
     }
 }

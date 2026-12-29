@@ -1056,6 +1056,9 @@ pub(crate) enum Wait {
     /// writes later work reads with no barrier of the title's between
     /// ([`after_dispatch`]).
     AfterDispatch,
+    /// After the dispatch that clears the exposure's histograms, before the
+    /// one that adds into them ([`after_dispatch`], LumeGX-RDNA1 `4b026b79`, GPL-3.0).
+    HistogramCleared,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1092,6 +1095,10 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
             },
+            Wait::HistogramCleared => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1105,6 +1112,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => "after a clamp",
             Wait::AfterDispatch => "after a dispatch whose writes later work reads",
+            Wait::HistogramCleared => "after the clear of the exposure's histograms",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1116,7 +1124,7 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::AfterDispatch => stats::SITE_AFTER_DISPATCH,
+            Wait::AfterDispatch | Wait::HistogramCleared => stats::SITE_AFTER_DISPATCH,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -1132,10 +1140,19 @@ impl Wait {
 /// distant windows at night flickered or went missing.
 pub(crate) const WINDOW_CULLING: &str = "a1f6cdf8874960a9";
 
+/// `ClearHistogramDepthWeightedCS`: clears the two buffers of the exposure's
+/// histograms before `ComputeSceneHistogramDepthWeightedCS` (`214cae4f6e1ef745`)
+/// adds into them without a title barrier between (LumeGX-RDNA1 `4b026b79`, GPL-3.0).
+pub(crate) const HISTOGRAM_CLEAR: &str = "d511f57ab09c0a90";
+
 /// The wait of ours that follows each dispatch, direct or indirect, of
 /// compute program `hash`, if it needs one.
 pub(crate) fn after_dispatch(hash: &str) -> Option<Wait> {
-    (hash == WINDOW_CULLING).then_some(Wait::AfterDispatch)
+    match hash {
+        WINDOW_CULLING => Some(Wait::AfterDispatch),
+        HISTOGRAM_CLEAR => Some(Wait::HistogramCleared),
+        _ => None,
+    }
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -3078,9 +3095,12 @@ mod tests {
     #[test]
     fn after_dispatch_orders_window_culling_and_is_compute_safe() {
         assert_eq!(after_dispatch(WINDOW_CULLING), Some(Wait::AfterDispatch));
+        assert_eq!(after_dispatch(HISTOGRAM_CLEAR), Some(Wait::HistogramCleared));
         assert_eq!(after_dispatch("0000000000000000"), None);
         let g = Wait::AfterDispatch.global();
         assert_eq!(sanitize_compute_global(&g), g);
+        let h = Wait::HistogramCleared.global();
+        assert_eq!(sanitize_compute_global(&h), h);
     }
 
     #[test]

@@ -475,12 +475,29 @@ struct BlockedWinner {
     bypasses: usize,
 }
 
+/// Real-time priority class index (`PRIORITY_CLASSES - 1`).
+const REALTIME_CLASS: usize = PRIORITY_CLASSES - 1;
+/// Logical thread ceiling for default strict-FIFO urgent DirectStorage reads
+/// (Coroq `96272a95`, GPL-3.0: every PC of up to 6 cores / 12 threads).
+const ORDERED_THREADS: std::ops::RangeInclusive<usize> = 1..=12;
+const ORDERED_READERS: usize = 8;
+
+fn in_order_for(asked: Option<&str>, parallelism: usize, readers: usize) -> bool {
+    match asked.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => ORDERED_THREADS.contains(&parallelism) && readers <= ORDERED_READERS,
+    }
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     destinations: destinations::Destinations,
     next_id: u64,
     /// Submission order over all queues.
     next_seq: u64,
+    /// Serve urgent (real-time) queues in strict FIFO submission order (`LARP_DSTORAGE_FIFO`).
+    in_order: bool,
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
@@ -592,6 +609,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     destinations: Default::default(),
                     next_id: 0,
                     next_seq: 0,
+                    in_order: false,
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
@@ -622,7 +640,17 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        let in_order = in_order_for(
+            std::env::var("LARP_DSTORAGE_FIFO").ok().as_deref(),
+            parallelism,
+            started,
+        );
+        scheduler.lock().in_order = in_order;
+        tracing::info!(
+            workers = started,
+            in_order,
+            "dstorage: workers (LARP_DSTORAGE_FIFO: urgent queues in send order on <= 12 threads)"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -727,7 +755,11 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let in_order = self.in_order;
+        let key = |l: &Lane, seq: u64| {
+            let lane_order = if in_order && l.class == REALTIME_CLASS { 0 } else { l.clock };
+            (clock[l.class], l.class, lane_order, seq)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
@@ -1811,6 +1843,7 @@ mod queue_tests {
             destinations: Default::default(),
             next_id: 0,
             next_seq: 0,
+            in_order: false,
             staged: 0,
             staging,
             starved: false,
@@ -2415,5 +2448,15 @@ mod queue_tests {
 
         assert_eq!(release::<File>(file), 0);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn in_order_fifo_defaults_on_six_cores_or_fewer() {
+        assert!(in_order_for(None, 12, 8));
+        assert!(in_order_for(None, 6, 4));
+        assert!(!in_order_for(None, 16, 8));
+        assert!(!in_order_for(None, 12, 12));
+        assert!(!in_order_for(Some("0"), 12, 4));
+        assert!(in_order_for(Some("1"), 32, 16));
     }
 }
